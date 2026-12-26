@@ -3,23 +3,19 @@ use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::Poll;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures_core::Stream;
 use lumen_core::{LumenError, PrintOutcome};
 use zbus::{Connection, Fd, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
-const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+use crate::portal_req::{
+    PORTAL_DEST, PORTAL_PATH, REQUEST_IFACE, await_portal_response, next_handle_token,
+    next_temp_seq, request_object_path,
+};
+
 const PRINT_IFACE: &str = "org.freedesktop.portal.Print";
-const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 
 const PT_PER_MM: f32 = 72.0 / 25.4;
-
-static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Page geometry in PostScript points (`1 pt = 1/72 in`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -201,37 +197,6 @@ pub fn build_single_page_jpeg_pdf(
     Ok(pdf)
 }
 
-fn next_handle_token(prefix: &str) -> String {
-    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}_{}_{seq}", std::process::id())
-}
-
-fn request_object_path(conn: &Connection, token: &str) -> Result<String, LumenError> {
-    let unique = conn
-        .unique_name()
-        .ok_or_else(|| LumenError::Interop("D-Bus connection has no unique name".into()))?;
-    let cleaned = unique.as_str().trim_start_matches(':').replace('.', "_");
-    Ok(format!(
-        "/org/freedesktop/portal/desktop/request/{cleaned}/{token}"
-    ))
-}
-
-async fn await_portal_response(
-    stream: &mut (impl Stream<Item = zbus::Message> + Unpin),
-) -> Result<(u32, HashMap<String, OwnedVariant>), LumenError> {
-    let msg = std::future::poll_fn(|cx| match Pin::new(&mut *stream).poll_next(cx) {
-        Poll::Ready(Some(m)) => Poll::Ready(Some(m)),
-        Poll::Ready(None) => Poll::Ready(None),
-        Poll::Pending => Poll::Pending,
-    })
-    .await
-    .ok_or_else(|| LumenError::Interop("print portal request stream closed early".into()))?;
-
-    msg.body()
-        .deserialize::<(u32, HashMap<String, OwnedVariant>)>()
-        .map_err(|e| LumenError::Interop(format!("invalid print portal response: {e}")))
-}
-
 fn inner_variant_f64(val: &Variant<'_>) -> Option<f64> {
     if let Ok(inner) = val.downcast_ref::<Variant<'_>>() {
         return inner.downcast_ref::<f64>().ok();
@@ -308,7 +273,7 @@ fn create_unlinked_temp_pdf(pdf_bytes: &[u8]) -> Result<fs::File, LumenError> {
     let path = std::env::temp_dir().join(format!(
         "lumen_print_{}_{nanos}_{}.pdf",
         std::process::id(),
-        TOKEN_SEQ.fetch_add(1, Ordering::Relaxed)
+        next_temp_seq()
     ));
     let mut file = OpenOptions::new()
         .read(true)
@@ -374,7 +339,7 @@ pub fn print_image_via_portal(
             .await
             .map_err(|e| LumenError::Interop(format!("PreparePrint failed: {e}")))?;
 
-        let (code, results) = await_portal_response(&mut prep_stream).await?;
+        let (code, results) = await_portal_response(&mut prep_stream, "print portal").await?;
         if code == 1 {
             return Ok(PrintOutcome::Cancelled);
         }
@@ -417,7 +382,7 @@ pub fn print_image_via_portal(
             .await
             .map_err(|e| LumenError::Interop(format!("Print call failed: {e}")))?;
 
-        let (print_code, _) = await_portal_response(&mut job_stream).await?;
+        let (print_code, _) = await_portal_response(&mut job_stream, "print job").await?;
         match print_code {
             0 => Ok(PrintOutcome::Sent),
             1 => Ok(PrintOutcome::Cancelled),

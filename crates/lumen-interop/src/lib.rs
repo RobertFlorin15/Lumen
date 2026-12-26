@@ -1,14 +1,20 @@
+pub mod chooser;
 pub mod clipboard;
+pub mod config;
 pub mod folder;
 pub mod interop;
+pub mod open_with;
 pub mod portal;
+pub(crate) mod portal_req;
 pub mod print;
 pub mod state;
 pub mod thumbnails;
 pub mod trash;
+pub mod wallpaper;
 
 pub use clipboard::LinuxClipboard;
-pub use folder::LinuxFolderSource;
+pub use config::{load_config, parse_config, save_config, serialize_config};
+pub use folder::{LinuxFolderSource, sort_entries};
 pub use interop::LinuxDesktopInterop;
 pub use state::{load_theme_slug, save_theme_slug};
 pub use thumbnails::FreedesktopThumbnailCache;

@@ -12,6 +12,46 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(75);
 
+/// Sorts a slice of `FolderEntry` items in-place according to `sort`.
+pub fn sort_entries(entries: &mut [FolderEntry], sort: SortOrder) {
+    match sort {
+        SortOrder::NaturalNameAsc => {
+            entries.sort_by(|a, b| natural_cmp(&a.file_name, &b.file_name));
+        }
+        SortOrder::NaturalNameDesc => {
+            entries.sort_by(|a, b| natural_cmp(&b.file_name, &a.file_name));
+        }
+        SortOrder::ModifiedDesc => {
+            entries.sort_by(|a, b| {
+                b.modified
+                    .cmp(&a.modified)
+                    .then_with(|| natural_cmp(&a.file_name, &b.file_name))
+            });
+        }
+        SortOrder::ModifiedAsc => {
+            entries.sort_by(|a, b| {
+                a.modified
+                    .cmp(&b.modified)
+                    .then_with(|| natural_cmp(&a.file_name, &b.file_name))
+            });
+        }
+        SortOrder::SizeDesc => {
+            entries.sort_by(|a, b| {
+                b.byte_len
+                    .cmp(&a.byte_len)
+                    .then_with(|| natural_cmp(&a.file_name, &b.file_name))
+            });
+        }
+        SortOrder::SizeAsc => {
+            entries.sort_by(|a, b| {
+                a.byte_len
+                    .cmp(&b.byte_len)
+                    .then_with(|| natural_cmp(&a.file_name, &b.file_name))
+            });
+        }
+    }
+}
+
 /// Linux directory enumerator and debounced `inotify` watcher.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxFolderSource;
@@ -67,42 +107,7 @@ impl FolderSource for LinuxFolderSource {
             });
         }
 
-        match sort {
-            SortOrder::NaturalNameAsc => {
-                entries.sort_by(|a, b| natural_cmp(&a.file_name, &b.file_name));
-            }
-            SortOrder::NaturalNameDesc => {
-                entries.sort_by(|a, b| natural_cmp(&b.file_name, &a.file_name));
-            }
-            SortOrder::ModifiedDesc => {
-                entries.sort_by(|a, b| {
-                    b.modified
-                        .cmp(&a.modified)
-                        .then_with(|| natural_cmp(&a.file_name, &b.file_name))
-                });
-            }
-            SortOrder::ModifiedAsc => {
-                entries.sort_by(|a, b| {
-                    a.modified
-                        .cmp(&b.modified)
-                        .then_with(|| natural_cmp(&a.file_name, &b.file_name))
-                });
-            }
-            SortOrder::SizeDesc => {
-                entries.sort_by(|a, b| {
-                    b.byte_len
-                        .cmp(&a.byte_len)
-                        .then_with(|| natural_cmp(&a.file_name, &b.file_name))
-                });
-            }
-            SortOrder::SizeAsc => {
-                entries.sort_by(|a, b| {
-                    a.byte_len
-                        .cmp(&b.byte_len)
-                        .then_with(|| natural_cmp(&a.file_name, &b.file_name))
-                });
-            }
-        }
+        sort_entries(&mut entries, sort);
 
         Ok(entries)
     }

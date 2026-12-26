@@ -2,15 +2,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use lumen_core::{
-    ClipboardPayload, DecodedFrame, DesktopInterop, ImageKey, LumenError, PortalAppearance,
-    PrintOutcome, ThumbnailSize, TrashReceipt, WatchHandle,
+    ClipboardPayload, DecodedFrame, DesktopInterop, ExternalAppEntry, ImageFormat, ImageKey,
+    LumenError, PortalAppearance, PrintOutcome, ThumbnailSize, TrashReceipt, WallpaperOutcome,
+    WatchHandle,
 };
 
+use crate::chooser;
 use crate::clipboard::LinuxClipboard;
+use crate::open_with;
 use crate::portal;
 use crate::print;
 use crate::thumbnails::FreedesktopThumbnailCache;
 use crate::trash::XdgTrash;
+use crate::wallpaper;
 
 /// Native Linux / Ubuntu / GNOME implementation of `DesktopInterop`.
 ///
@@ -113,5 +117,34 @@ impl DesktopInterop for LinuxDesktopInterop {
         height: u32,
     ) -> Result<PrintOutcome, LumenError> {
         print::print_image_via_portal(title, jpeg_bytes, width, height)
+    }
+
+    fn open_file_dialog(
+        &self,
+        title: &str,
+        initial_dir: Option<&Path>,
+    ) -> Result<Vec<PathBuf>, LumenError> {
+        chooser::open_files_via_portal(title, initial_dir)
+    }
+
+    fn save_file_dialog(
+        &self,
+        title: &str,
+        suggested_name: &str,
+        initial_dir: Option<&Path>,
+    ) -> Result<Option<PathBuf>, LumenError> {
+        chooser::save_file_via_portal(title, suggested_name, initial_dir)
+    }
+
+    fn set_wallpaper(&self, path: &Path) -> Result<WallpaperOutcome, LumenError> {
+        wallpaper::set_wallpaper_via_portal(path)
+    }
+
+    fn list_open_with_apps(&self, format: ImageFormat) -> Vec<ExternalAppEntry> {
+        open_with::list_open_with_apps(format)
+    }
+
+    fn launch_with_app(&self, exec_line: &str, path: &Path) -> Result<(), LumenError> {
+        open_with::launch_desktop_exec(exec_line, path)
     }
 }
