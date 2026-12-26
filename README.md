@@ -113,14 +113,16 @@ Measured on **16-core Linux (Wayland)**, release build (`2026-12-26`):
 
 | Fixture | Resolution | Min (ms) | Median (ms) | VmRSS (MiB) | PSS (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `bench_12mp.jpg` | 4000×3000 | 71.52 | 73.21 | 123.2 | 120.8 |
-| `bench_24mp.jpg` | 6000×4000 | 139.40 | 140.36 | 218.1 | 215.7 |
-| `bench_12mp.png` | 4000×3000 | 87.08 | 87.61 | 122.4 | 120.2 |
-| `bench_12mp.webp` | 4000×3000 | 158.21 | 159.32 | 137.6 | 135.2 |
+| `bench_12mp.jpg` | 4000×3000 | 23.34 | 30.48 | 26.3 | 23.9 |
+| `bench_24mp.jpg` | 6000×4000 | 29.51 | 32.38 | 44.8 | 42.4 |
+| `bench_12mp.png` | 4000×3000 | 57.78 | 58.78 | 73.9 | 71.5 |
+| `bench_12mp.webp` | 4000×3000 | 130.27 | 130.75 | 77.8 | 75.3 |
 
-- **Arrow-key scrubbing (hot LRU cache):** `0.0002 ms/image` (`70.0%` hit rate across 10 × 12 MP JPEGs, cache bounded at `366.2 MiB / 384 MiB`).
-- **Cold startup (first presented Wayland frame with 12 MP JPEG):** `267.45 ms` median (includes Vulkan/`wgpu` device initialization + full 12 MP decode).
-- **GNOME Loupe 24 MP steady-state memory:** `226.5 MiB VmRSS / 212.4 MiB PSS` (compare with Lumen's `218.1 MiB VmRSS / 215.7 MiB PSS` on 24 MP decode).
+- **Arrow-key scrubbing (hot LRU cache):** `0.0001 ms/image` (`75.0%` hit rate across 10 × 12 MP JPEGs, `332.98 ms` total cold-to-warm, cache `124.8 MiB / 384 MiB`, `192.0 MiB VmRSS / 189.6 MiB PSS`).
+- **Cold startup (first presented Wayland frame with 12 MP JPEG):** `138.43 ms` median, `150.8 MiB VmRSS / 145.3 MiB PSS` (includes Vulkan/`wgpu` device initialization + reduced-IDCT Tier-1 decode, with folder scan, prefetch, and portal D-Bus deferred post-first-frame).
+- **24 MP steady-state memory (live Wayland, inside `target/bench-fixtures/`):**
+  - **Lumen:** `271.2 MiB VmRSS / 265.6 MiB PSS` (with sibling fixtures prefetched post-first-frame; `44.8 MiB VmRSS / 42.4 MiB PSS` headless decode).
+  - **GNOME Loupe:** `226.1 MiB VmRSS / 213.5 MiB PSS`.
 
 ---
 
