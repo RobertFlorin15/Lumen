@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use lumen_core::{
-    ColorSpaceInfo, CropRect, DecodedFrame, ExifMetadata, ExportFormat, FolderEntry,
-    HistogramData, ImageFormat, ImageKey, PixelSamplePatch, PortalAppearance, ThumbnailSize,
-    TileCoord, TransformState, TrashReceipt,
+    ColorSpaceInfo, CropRect, DecodedFrame, ExifMetadata, ExportFormat, ExternalAppEntry,
+    FolderEntry, HistogramData, ImageFormat, ImageKey, LumenConfig, PixelSamplePatch,
+    PortalAppearance, SortOrder, ThumbnailSize, TileCoord, TransformState, TrashReceipt,
 };
 
 use crate::theme::ThemeKind;
@@ -12,6 +12,31 @@ use crate::theme::ThemeKind;
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     OpenPath(PathBuf),
+    OpenPaths(Vec<PathBuf>),
+    OpenFileDialog {
+        initial_dir: Option<PathBuf>,
+    },
+    SaveImageAs {
+        key: ImageKey,
+        format: ExportFormat,
+        quality: u8,
+        crop: Option<CropRect>,
+        transform: TransformState,
+    },
+    SetAsWallpaper {
+        path: PathBuf,
+    },
+    SetSortOrder(SortOrder),
+    RequestOpenWithApps {
+        path: PathBuf,
+        format: ImageFormat,
+    },
+    LaunchOpenWithApp {
+        name: String,
+        exec: String,
+        path: PathBuf,
+    },
+    ConfigChanged(LumenConfig),
     Navigate {
         index: usize,
         nav_gen: u64,
@@ -176,6 +201,11 @@ pub enum BackendEvent {
         path: PathBuf,
     },
     PortalAppearanceChanged(PortalAppearance),
+    OpenWithAppsReady {
+        path: PathBuf,
+        apps: Vec<ExternalAppEntry>,
+    },
+    SortOrderApplied(SortOrder),
     ToastInfo(String),
     ToastError(String),
 }

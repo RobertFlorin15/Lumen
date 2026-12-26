@@ -1,5 +1,5 @@
 use gpui::{Rgba, rgba};
-use lumen_core::PortalColorScheme;
+use lumen_core::{CheckerboardStyle, PortalColorScheme};
 
 /// The four original Lumen UI themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -182,6 +182,38 @@ impl LumenTheme {
             };
         }
         self
+    }
+
+    /// Overrides the transparency checkerboard pair according to the user's configured style.
+    pub fn with_checkerboard(mut self, style: CheckerboardStyle) -> Self {
+        match style {
+            CheckerboardStyle::Default => self,
+            CheckerboardStyle::Subtle => {
+                if self.kind.is_dark() {
+                    self.checker_a = rgba(0x131519FF);
+                    self.checker_b = rgba(0x181B21FF);
+                } else {
+                    self.checker_a = rgba(0xF5F5F7FF);
+                    self.checker_b = rgba(0xEDEDEEFF);
+                }
+                self
+            }
+            CheckerboardStyle::HighContrast => {
+                if self.kind.is_dark() {
+                    self.checker_a = rgba(0x101216FF);
+                    self.checker_b = rgba(0x3A404DFF);
+                } else {
+                    self.checker_a = rgba(0xFFFFFFFF);
+                    self.checker_b = rgba(0xB8C0CCFF);
+                }
+                self
+            }
+            CheckerboardStyle::Solid => {
+                self.checker_a = self.canvas_bg;
+                self.checker_b = self.canvas_bg;
+                self
+            }
+        }
     }
 }
 

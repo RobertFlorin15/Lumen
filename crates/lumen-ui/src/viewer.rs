@@ -12,8 +12,9 @@ use gpui::{
 };
 use lumen_core::{
     ColorSpaceInfo, CompareLayout, CropAspect, ExifMetadata, ExportFormat, FolderEntry,
-    HistogramData, ImageFormat, ImageKey, PIXEL_GRID_MIN_ZOOM, PixelSamplePatch, TIER2_TILE_SIZE,
-    ThumbnailSize, TileCoord, TransformState, TrashReceipt, ViewportCamera,
+    HistogramData, ImageFormat, ImageKey, LumenConfig, PIXEL_GRID_MIN_ZOOM, PixelSamplePatch,
+    SortOrder, TIER2_TILE_SIZE, ThumbnailSize, TileCoord, TransformState, TrashReceipt,
+    ViewportCamera,
 };
 
 use crate::atlas::{
@@ -22,7 +23,11 @@ use crate::atlas::{
 };
 use crate::crop::{CropDrag, CropState};
 use crate::filmstrip::FilmstripState;
+use crate::grid::GridViewState;
 use crate::inspector::{INSPECTOR_WIDTH_PX, format_file_size, paint_histogram};
+use crate::palette::{
+    ModalKind, PALETTE_COMMANDS, PaletteCommand, SHORTCUT_GROUPS, filter_commands, filter_entries,
+};
 use crate::protocol::{BackendEvent, UiCommand};
 use crate::theme::{LumenTheme, ThemeKind};
 use crate::viewport::{
@@ -130,15 +135,26 @@ pub struct LumenViewer {
     toast_gen: u64,
     first_frame_reported: bool,
     on_first_frame: Option<FirstFrameCallback>,
+    config: LumenConfig,
+    grid: GridViewState,
+    modal: Option<ModalKind>,
+    slideshow_active: bool,
+    slideshow_gen: u64,
+    auto_compare_pending: bool,
 }
 
 impl LumenViewer {
     pub fn new(
         cmd_tx: Sender<UiCommand>,
         initial_theme: ThemeKind,
+        initial_config: LumenConfig,
+        initial_compare: bool,
         on_first_frame: Option<FirstFrameCallback>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut filmstrip = FilmstripState::new();
+        filmstrip.visible = initial_config.show_filmstrip;
+        let gpu_budget = initial_config.gpu_budget_mib.clamp(32, 1024) * 1024 * 1024;
         Self {
             focus_handle: cx.focus_handle(),
             cmd_tx,
@@ -153,7 +169,7 @@ impl LumenViewer {
             active_tile_bucket: None,
             in_flight_tiles: HashSet::new(),
             camera: ViewportCamera::default(),
-            atlas: GpuAtlasRegistry::default(),
+            atlas: GpuAtlasRegistry::new(gpu_budget),
             active_display: None,
             decode_error: None,
             last_viewport_logical: (1280.0, 800.0),
@@ -172,7 +188,7 @@ impl LumenViewer {
             anim_gen: 0,
             raw_develop_requested_gen: 0,
             raw_upgrade_timer_gen: 0,
-            filmstrip: FilmstripState::new(),
+            filmstrip,
             requested_thumbs: HashSet::new(),
             compare: None,
             compare_gen_counter: 0,
@@ -193,6 +209,12 @@ impl LumenViewer {
             toast_gen: 0,
             first_frame_reported: false,
             on_first_frame,
+            config: initial_config,
+            grid: GridViewState::new(),
+            modal: None,
+            slideshow_active: false,
+            slideshow_gen: 0,
+            auto_compare_pending: initial_compare,
         }
     }
 
@@ -238,6 +260,24 @@ impl LumenViewer {
                 }
                 if self.filmstrip.visible {
                     self.request_visible_thumbnails();
+                }
+                if self.grid.visible {
+                    if let Some(idx) = active_index {
+                        self.grid.ensure_index_visible(
+                            idx,
+                            self.entries.len(),
+                            self.last_window_content_logical.0,
+                            self.last_window_content_logical.1,
+                        );
+                    }
+                    self.request_grid_thumbnails();
+                }
+                if self.auto_compare_pending
+                    && self.active_display.is_some()
+                    && self.entries.len() >= 2
+                {
+                    self.auto_compare_pending = false;
+                    self.toggle_compare_mode(cx);
                 }
                 cx.notify();
             }
@@ -565,12 +605,40 @@ impl LumenViewer {
                 }
                 cx.notify();
             }
+            BackendEvent::OpenWithAppsReady { path, apps } => {
+                if let Some(ModalKind::OpenWith {
+                    path: modal_path,
+                    apps: modal_apps,
+                    selected,
+                    loading,
+                }) = self.modal.as_mut()
+                    && *modal_path == path
+                {
+                    *modal_apps = apps;
+                    *selected = 0;
+                    *loading = false;
+                    cx.notify();
+                }
+            }
+            BackendEvent::SortOrderApplied(order) => {
+                self.config.sort_order = order;
+                self.request_visible_thumbnails();
+                self.request_grid_thumbnails();
+                cx.notify();
+            }
             BackendEvent::ToastInfo(msg) => {
                 self.show_toast(msg, None, false, window, cx);
             }
             BackendEvent::ToastError(msg) => {
                 self.show_toast(msg, None, true, window, cx);
             }
+        }
+        if self.auto_compare_pending
+            && self.active_display.is_some()
+            && self.entries.len() >= 2
+        {
+            self.auto_compare_pending = false;
+            self.toggle_compare_mode(cx);
         }
     }
 
@@ -1120,6 +1188,8 @@ impl LumenViewer {
 
     fn toggle_filmstrip(&mut self, cx: &mut Context<Self>) {
         self.filmstrip.visible = !self.filmstrip.visible;
+        self.config.show_filmstrip = self.filmstrip.visible;
+        let _ = self.cmd_tx.send(UiCommand::ConfigChanged(self.config.clone()));
         if self.filmstrip.visible {
             if let Some(idx) = self.active_index {
                 self.filmstrip.ensure_index_visible(
@@ -1129,6 +1199,282 @@ impl LumenViewer {
                 );
             }
             self.request_visible_thumbnails();
+        }
+        cx.notify();
+    }
+
+    fn toggle_grid_view(&mut self, cx: &mut Context<Self>) {
+        self.grid.visible = !self.grid.visible;
+        if self.grid.visible {
+            self.stop_slideshow();
+            self.crop.cancel();
+            self.picker_active = false;
+            self.picker_patch = None;
+            if let Some(idx) = self.active_index {
+                self.grid.ensure_index_visible(
+                    idx,
+                    self.entries.len(),
+                    self.last_window_content_logical.0,
+                    self.last_window_content_logical.1,
+                );
+            }
+            self.request_grid_thumbnails();
+        }
+        cx.notify();
+    }
+
+    fn request_grid_thumbnails(&mut self) {
+        if !self.grid.visible || self.entries.is_empty() {
+            return;
+        }
+        let range = self.grid.request_range(
+            self.entries.len(),
+            self.last_window_content_logical.0,
+            self.last_window_content_logical.1,
+        );
+        let mut batch = Vec::new();
+        for idx in range {
+            if let Some(entry) = self.entries.get(idx) {
+                let key = entry.image_key();
+                if !self.atlas.has_thumbnail(&key) && !self.requested_thumbs.contains(&key) {
+                    self.requested_thumbs.insert(key);
+                    batch.push(entry.clone());
+                }
+            }
+        }
+        if !batch.is_empty() {
+            let _ = self.cmd_tx.send(UiCommand::RequestThumbnails {
+                entries: batch,
+                size: ThumbnailSize::Large,
+            });
+        }
+    }
+
+    fn stop_slideshow(&mut self) {
+        if self.slideshow_active {
+            self.slideshow_active = false;
+            self.slideshow_gen += 1;
+        }
+    }
+
+    fn toggle_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slideshow_active {
+            self.stop_slideshow();
+            cx.notify();
+            return;
+        }
+        if self.entries.len() < 2 {
+            self.show_toast("Slideshow needs at least 2 images".into(), None, false, window, cx);
+            return;
+        }
+        self.grid.visible = false;
+        self.crop.cancel();
+        self.picker_active = false;
+        self.picker_patch = None;
+        if self.compare.is_some() {
+            self.compare = None;
+            self.atlas.pin_compare(None);
+        }
+        self.slideshow_active = true;
+        self.slideshow_gen += 1;
+        let expected_gen = self.slideshow_gen;
+        let interval = Duration::from_secs(self.config.slideshow_interval_secs.clamp(1, 60) as u64);
+        cx.notify();
+
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                executor.timer(interval).await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if !this.slideshow_active || this.slideshow_gen != expected_gen {
+                            return false;
+                        }
+                        if this.modal.is_some() || this.grid.visible || this.entries.len() < 2 {
+                            return true;
+                        }
+                        let cur = this.active_index.unwrap_or(0);
+                        let next = (cur + 1) % this.entries.len();
+                        this.active_index = Some(next);
+                        this.nav_gen += 1;
+                        this.crop.cancel();
+                        this.picker_patch = None;
+                        this.picker_last_pixel = None;
+                        if let Some(entry) = this.entries.get(next) {
+                            let _ = this.cmd_tx.send(UiCommand::Navigate {
+                                index: next,
+                                nav_gen: this.nav_gen,
+                                viewport_px: this.current_viewport_device_px(),
+                                transform: TransformState::default(),
+                            });
+                            let _ = entry;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_open_file_dialog(&self) {
+        let initial_dir = self
+            .active_key
+            .as_ref()
+            .and_then(|k| k.path.parent().map(|p| p.to_path_buf()));
+        let _ = self.cmd_tx.send(UiCommand::OpenFileDialog { initial_dir });
+    }
+
+    fn trigger_save_as(&self) {
+        let Some(key) = self.active_key.clone() else {
+            return;
+        };
+        let _ = self.cmd_tx.send(UiCommand::SaveImageAs {
+            key,
+            format: self.crop.format,
+            quality: self.crop.quality,
+            crop: self.crop.active.then_some(self.crop.rect),
+            transform: self.camera.transform,
+        });
+    }
+
+    fn trigger_set_wallpaper(&self) {
+        let Some(key) = self.active_key.as_ref() else {
+            return;
+        };
+        let _ = self.cmd_tx.send(UiCommand::SetAsWallpaper {
+            path: key.path.clone(),
+        });
+    }
+
+    fn set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        self.config.sort_order = order;
+        let _ = self.cmd_tx.send(UiCommand::SetSortOrder(order));
+        let _ = self.cmd_tx.send(UiCommand::ConfigChanged(self.config.clone()));
+        cx.notify();
+    }
+
+    fn cycle_sort_order(&mut self, cx: &mut Context<Self>) {
+        let next = self.config.sort_order.next();
+        self.set_sort_order(next, cx);
+    }
+
+    fn cycle_checkerboard(&mut self, cx: &mut Context<Self>) {
+        self.config.checkerboard_style = self.config.checkerboard_style.next();
+        let _ = self.cmd_tx.send(UiCommand::ConfigChanged(self.config.clone()));
+        cx.notify();
+    }
+
+    fn open_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.modal = Some(ModalKind::CommandPalette {
+            query: String::new(),
+            selected: 0,
+        });
+        cx.notify();
+    }
+
+    fn open_quick_jump(&mut self, cx: &mut Context<Self>) {
+        self.modal = Some(ModalKind::QuickJump {
+            query: String::new(),
+            selected: 0,
+        });
+        cx.notify();
+    }
+
+    fn open_with_modal(&mut self, cx: &mut Context<Self>) {
+        let (Some(key), Some(d)) = (self.active_key.as_ref(), self.active_display.as_ref()) else {
+            return;
+        };
+        let path = key.path.clone();
+        let format = d.format;
+        self.modal = Some(ModalKind::OpenWith {
+            path: path.clone(),
+            apps: Vec::new(),
+            selected: 0,
+            loading: true,
+        });
+        let _ = self.cmd_tx.send(UiCommand::RequestOpenWithApps { path, format });
+        cx.notify();
+    }
+
+    fn open_shortcuts_help(&mut self, cx: &mut Context<Self>) {
+        self.modal = Some(ModalKind::ShortcutsHelp);
+        cx.notify();
+    }
+
+    fn execute_palette_command(
+        &mut self,
+        cmd: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = None;
+        match cmd {
+            PaletteCommand::OpenFile => self.trigger_open_file_dialog(),
+            PaletteCommand::SaveAs => self.trigger_save_as(),
+            PaletteCommand::SetAsWallpaper => self.trigger_set_wallpaper(),
+            PaletteCommand::OpenWith => self.open_with_modal(cx),
+            PaletteCommand::ToggleGrid => self.toggle_grid_view(cx),
+            PaletteCommand::ToggleFilmstrip => self.toggle_filmstrip(cx),
+            PaletteCommand::ToggleCompare => self.toggle_compare_mode(cx),
+            PaletteCommand::ToggleInspector => self.toggle_inspector(cx),
+            PaletteCommand::TogglePicker => self.toggle_picker(cx),
+            PaletteCommand::ToggleCrop => self.toggle_crop_mode(cx),
+            PaletteCommand::ToggleSlideshow => self.toggle_slideshow(window, cx),
+            PaletteCommand::Print => self.trigger_print(),
+            PaletteCommand::CycleSortOrder => self.cycle_sort_order(cx),
+            PaletteCommand::SetSort(order) => self.set_sort_order(order, cx),
+            PaletteCommand::RotateCw => {
+                self.camera.transform.rotate_cw();
+                self.camera.pan_logical = (0.0, 0.0);
+                self.crop.cancel();
+                self.request_transformed_frame(true);
+            }
+            PaletteCommand::RotateCcw => {
+                self.camera.transform.rotate_ccw();
+                self.camera.pan_logical = (0.0, 0.0);
+                self.crop.cancel();
+                self.request_transformed_frame(true);
+            }
+            PaletteCommand::FlipH => {
+                self.camera.transform.toggle_flip_h();
+                self.request_transformed_frame(true);
+            }
+            PaletteCommand::FlipV => {
+                self.camera.transform.toggle_flip_v();
+                self.request_transformed_frame(true);
+            }
+            PaletteCommand::CycleTheme => self.cycle_theme(cx),
+            PaletteCommand::CycleCheckerboard => self.cycle_checkerboard(cx),
+            PaletteCommand::TogglePixelGrid => {
+                self.show_pixel_grid = !self.show_pixel_grid;
+            }
+            PaletteCommand::ToggleFullscreen => window.toggle_fullscreen(),
+            PaletteCommand::CopyImage => {
+                if let Some(key) = self.active_key.clone() {
+                    let _ = self.cmd_tx.send(UiCommand::CopyImageToClipboard {
+                        key,
+                        transform: self.camera.transform,
+                    });
+                }
+            }
+            PaletteCommand::CopyFileUri => {
+                if let Some(key) = self.active_key.clone() {
+                    let _ = self.cmd_tx.send(UiCommand::CopyFileToClipboard { path: key.path });
+                }
+            }
+            PaletteCommand::RevealInFileManager => {
+                if let Some(key) = self.active_key.clone() {
+                    let _ = self.cmd_tx.send(UiCommand::RevealInFileManager { path: key.path });
+                }
+            }
+            PaletteCommand::MoveToTrash => self.trigger_trash(),
+            PaletteCommand::UndoTrash => self.trigger_undo_trash(),
+            PaletteCommand::ShowShortcuts => self.open_shortcuts_help(cx),
         }
         cx.notify();
     }
@@ -1230,7 +1576,9 @@ impl LumenViewer {
 
     fn cycle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme_kind = self.theme_kind.next();
+        self.config.theme_mode = self.theme_kind.slug().to_string();
         let _ = self.cmd_tx.send(UiCommand::ThemeChanged(self.theme_kind));
+        let _ = self.cmd_tx.send(UiCommand::ConfigChanged(self.config.clone()));
         cx.notify();
     }
 
@@ -1285,9 +1633,165 @@ impl LumenViewer {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
+
+        // 1. Active modal overlay consumes all keyboard input.
+        if self.modal.is_some() {
+            self.handle_modal_key(event, window, cx);
+            return;
+        }
+
+        // 2. Global overlay/file shortcuts (always work, including in Grid Overview).
+        match (ctrl, shift, key) {
+            (true, true, "w") => {
+                self.trigger_set_wallpaper();
+                return;
+            }
+            (true, false, "w") => {
+                window.remove_window();
+                return;
+            }
+            (true, true, "p") => {
+                self.open_command_palette(cx);
+                return;
+            }
+            (true, false, "k") => {
+                self.open_quick_jump(cx);
+                return;
+            }
+            (true, false, "o") => {
+                self.trigger_open_file_dialog();
+                return;
+            }
+            (true, true, "o") => {
+                self.cycle_sort_order(cx);
+                return;
+            }
+            (true, false, "g") => {
+                self.toggle_grid_view(cx);
+                return;
+            }
+            (false, _, "f1") | (false, _, "?") => {
+                self.open_shortcuts_help(cx);
+                return;
+            }
+            (false, false, "f5") => {
+                self.toggle_slideshow(window, cx);
+                return;
+            }
+            _ => {}
+        }
+
+        // 3. Grid Overview navigation keys.
+        if self.grid.visible {
+            let cols = self.grid.columns(self.last_window_content_logical.0) as isize;
+            let total = self.entries.len();
+            match (ctrl, shift, key) {
+                (_, _, "escape") => {
+                    self.grid.visible = false;
+                    cx.notify();
+                }
+                (_, _, "left") => {
+                    self.grid.move_selection(
+                        -1,
+                        total,
+                        self.last_window_content_logical.0,
+                        self.last_window_content_logical.1,
+                    );
+                    self.request_grid_thumbnails();
+                    cx.notify();
+                }
+                (_, _, "right") => {
+                    self.grid.move_selection(
+                        1,
+                        total,
+                        self.last_window_content_logical.0,
+                        self.last_window_content_logical.1,
+                    );
+                    self.request_grid_thumbnails();
+                    cx.notify();
+                }
+                (_, _, "up") => {
+                    self.grid.move_selection(
+                        -cols,
+                        total,
+                        self.last_window_content_logical.0,
+                        self.last_window_content_logical.1,
+                    );
+                    self.request_grid_thumbnails();
+                    cx.notify();
+                }
+                (_, _, "down") => {
+                    self.grid.move_selection(
+                        cols,
+                        total,
+                        self.last_window_content_logical.0,
+                        self.last_window_content_logical.1,
+                    );
+                    self.request_grid_thumbnails();
+                    cx.notify();
+                }
+                (_, _, "pageup") => {
+                    self.grid.move_selection(
+                        -(cols * 3),
+                        total,
+                        self.last_window_content_logical.0,
+                        self.last_window_content_logical.1,
+                    );
+                    self.request_grid_thumbnails();
+                    cx.notify();
+                }
+                (_, _, "pagedown") => {
+                    self.grid.move_selection(
+                        cols * 3,
+                        total,
+                        self.last_window_content_logical.0,
+                        self.last_window_content_logical.1,
+                    );
+                    self.request_grid_thumbnails();
+                    cx.notify();
+                }
+                (_, _, "home") => {
+                    self.grid.ensure_index_visible(
+                        0,
+                        total,
+                        self.last_window_content_logical.0,
+                        self.last_window_content_logical.1,
+                    );
+                    self.request_grid_thumbnails();
+                    cx.notify();
+                }
+                (_, _, "end") if total > 0 => {
+                    self.grid.ensure_index_visible(
+                        total - 1,
+                        total,
+                        self.last_window_content_logical.0,
+                        self.last_window_content_logical.1,
+                    );
+                    self.request_grid_thumbnails();
+                    cx.notify();
+                }
+                (_, _, "enter") if total > 0 => {
+                    let target = self.grid.selected_index.min(total - 1);
+                    self.grid.visible = false;
+                    self.navigate_to(target, window, cx);
+                }
+                (_, _, "t") if !ctrl => self.cycle_theme(cx),
+                (_, _, "f") | (_, _, "f11") if !ctrl => {
+                    window.toggle_fullscreen();
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if !ctrl && !alt && event.keystroke.key_char.as_deref() == Some("?") {
+            self.open_shortcuts_help(cx);
+            return;
+        }
 
         match (ctrl, shift, key) {
-            (true, _, "w") => window.remove_window(),
             (true, _, "z") => {
                 self.trigger_undo_trash();
                 cx.notify();
@@ -1315,17 +1819,27 @@ impl LumenViewer {
                     let _ = self.cmd_tx.send(UiCommand::RevealInFileManager { path: key.path });
                 }
             }
+            (true, true, "s") => {
+                self.trigger_save_as();
+            }
             (true, _, "e") => {
+                self.stop_slideshow();
                 self.toggle_crop_mode(cx);
             }
             (true, false, "p") => {
                 self.trigger_print();
             }
+            (false, true, "enter") => {
+                self.open_with_modal(cx);
+            }
             (_, _, "enter") if self.crop.active => {
                 self.trigger_export_crop();
             }
             (_, _, "escape") => {
-                if self.crop.active {
+                if self.slideshow_active {
+                    self.stop_slideshow();
+                    cx.notify();
+                } else if self.crop.active {
                     self.crop.cancel();
                     cx.notify();
                 } else if self.picker_active {
@@ -1641,6 +2155,25 @@ impl LumenViewer {
                             }),
                         ))
                     })
+                    .when(self.slideshow_active, |el| {
+                        let label = format!("Slideshow · {}s", self.config.slideshow_interval_secs);
+                        el.child(self.hud_pill_button_owned(
+                            "slideshow-pill",
+                            label,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_slideshow(window, cx);
+                            }),
+                        ))
+                    })
+                    .child(self.hud_pill_button(
+                        "palette-btn",
+                        "⌘",
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_command_palette(cx);
+                        }),
+                    ))
                     .when(self.active_display.is_some(), |el| {
                         el.child(self.hud_pill_button(
                             "print-btn",
@@ -2390,6 +2923,12 @@ impl LumenViewer {
                         theme,
                         cx.listener(|this, _, _, cx| this.toggle_filmstrip(cx)),
                     ))
+                    .child(self.hud_pill_button(
+                        "grid-overview-toggle",
+                        if self.grid.visible { "Grid •" } else { "Grid" },
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_grid_view(cx)),
+                    ))
                     .child(self.hud_divider(theme))
                     .child(self.hud_icon_btn(
                         "rot-ccw",
@@ -2426,6 +2965,888 @@ impl LumenViewer {
                     )),
             )
             .into_any_element()
+    }
+
+    fn handle_modal_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control;
+        let alt = event.keystroke.modifiers.alt;
+
+        if key == "escape" {
+            self.modal = None;
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "w" {
+            window.remove_window();
+            return;
+        }
+
+        let Some(current) = self.modal.clone() else {
+            return;
+        };
+
+        match current {
+            ModalKind::ShortcutsHelp => {
+                if matches!(key, "enter" | "f1" | "?") {
+                    self.modal = None;
+                    cx.notify();
+                }
+            }
+            ModalKind::CommandPalette {
+                mut query,
+                mut selected,
+            } => {
+                let matches = filter_commands(&query);
+                match key {
+                    "up" if !matches.is_empty() => {
+                        selected = if selected == 0 {
+                            matches.len() - 1
+                        } else {
+                            selected - 1
+                        };
+                        self.modal = Some(ModalKind::CommandPalette { query, selected });
+                        cx.notify();
+                    }
+                    "down" if !matches.is_empty() => {
+                        selected = (selected + 1) % matches.len();
+                        self.modal = Some(ModalKind::CommandPalette { query, selected });
+                        cx.notify();
+                    }
+                    "enter" => {
+                        if let Some(&cmd_idx) = matches.get(selected.min(matches.len().saturating_sub(1))) {
+                            let cmd = PALETTE_COMMANDS[cmd_idx].id;
+                            self.execute_palette_command(cmd, window, cx);
+                        } else {
+                            self.modal = None;
+                            cx.notify();
+                        }
+                    }
+                    "backspace" => {
+                        query.pop();
+                        self.modal = Some(ModalKind::CommandPalette { query, selected: 0 });
+                        cx.notify();
+                    }
+                    _ if !ctrl && !alt => {
+                        if let Some(ch) = event.keystroke.key_char.as_deref()
+                            && !ch.is_empty()
+                            && ch.chars().all(|c| !c.is_control())
+                        {
+                            query.push_str(ch);
+                            self.modal = Some(ModalKind::CommandPalette { query, selected: 0 });
+                            cx.notify();
+                        } else if key.len() == 1 {
+                            query.push_str(key);
+                            self.modal = Some(ModalKind::CommandPalette { query, selected: 0 });
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ModalKind::QuickJump {
+                mut query,
+                mut selected,
+            } => {
+                let matches = filter_entries(&self.entries, &query);
+                match key {
+                    "up" if !matches.is_empty() => {
+                        selected = if selected == 0 {
+                            matches.len() - 1
+                        } else {
+                            selected - 1
+                        };
+                        self.modal = Some(ModalKind::QuickJump { query, selected });
+                        cx.notify();
+                    }
+                    "down" if !matches.is_empty() => {
+                        selected = (selected + 1) % matches.len();
+                        self.modal = Some(ModalKind::QuickJump { query, selected });
+                        cx.notify();
+                    }
+                    "enter" => {
+                        if let Some(&entry_idx) = matches.get(selected.min(matches.len().saturating_sub(1))) {
+                            self.modal = None;
+                            self.grid.visible = false;
+                            self.navigate_to(entry_idx, window, cx);
+                        } else {
+                            self.modal = None;
+                            cx.notify();
+                        }
+                    }
+                    "backspace" => {
+                        query.pop();
+                        self.modal = Some(ModalKind::QuickJump { query, selected: 0 });
+                        cx.notify();
+                    }
+                    _ if !ctrl && !alt => {
+                        if let Some(ch) = event.keystroke.key_char.as_deref()
+                            && !ch.is_empty()
+                            && ch.chars().all(|c| !c.is_control())
+                        {
+                            query.push_str(ch);
+                            self.modal = Some(ModalKind::QuickJump { query, selected: 0 });
+                            cx.notify();
+                        } else if key.len() == 1 {
+                            query.push_str(key);
+                            self.modal = Some(ModalKind::QuickJump { query, selected: 0 });
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ModalKind::OpenWith {
+                path,
+                apps,
+                mut selected,
+                loading,
+            } => {
+                if loading || apps.is_empty() {
+                    return;
+                }
+                match key {
+                    "up" => {
+                        selected = if selected == 0 {
+                            apps.len() - 1
+                        } else {
+                            selected - 1
+                        };
+                        self.modal = Some(ModalKind::OpenWith {
+                            path,
+                            apps,
+                            selected,
+                            loading,
+                        });
+                        cx.notify();
+                    }
+                    "down" => {
+                        selected = (selected + 1) % apps.len();
+                        self.modal = Some(ModalKind::OpenWith {
+                            path,
+                            apps,
+                            selected,
+                            loading,
+                        });
+                        cx.notify();
+                    }
+                    "enter" => {
+                        if let Some(app) = apps.get(selected.min(apps.len() - 1)) {
+                            let _ = self.cmd_tx.send(UiCommand::LaunchOpenWithApp {
+                                name: app.name.clone(),
+                                exec: app.exec.clone(),
+                                path,
+                            });
+                        }
+                        self.modal = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn render_grid_overview(
+        &mut self,
+        theme: LumenTheme,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let total = self.entries.len();
+        let cols = self.grid.columns(width);
+        let cell_w = self.grid.cell_width(width);
+        let scroll_off = self.grid.scroll_offset_px;
+        let range = self.grid.visible_range(total, width, height);
+        let selected_idx = self.grid.selected_index;
+        let active_idx = self.active_index;
+        let sort_label = self.config.sort_order.label();
+
+        let mut cards = Vec::with_capacity(range.len());
+        for idx in range {
+            let Some(entry) = self.entries.get(idx) else {
+                continue;
+            };
+            let key = entry.image_key();
+            let thumb = self
+                .atlas
+                .get_thumbnail(&key)
+                .map(|t| (t.image.clone(), t.width, t.height));
+            let row = idx / cols;
+            let col = idx % cols;
+            let left_px = GridViewState::PAD_X + col as f32 * (cell_w + GridViewState::CELL_GAP);
+            let top_px =
+                GridViewState::PAD_Y + row as f32 * GridViewState::ROW_STRIDE - scroll_off;
+            cards.push((
+                idx,
+                entry.file_name.clone(),
+                left_px,
+                top_px,
+                thumb,
+                idx == selected_idx,
+                active_idx == Some(idx),
+            ));
+        }
+
+        div()
+            .id("lumen-grid-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .bg(theme.canvas_bg)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(px(GridViewState::HEADER_HEIGHT))
+                    .px(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(theme.surface_solid)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("Grid Overview"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(format!("{total} items")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(self.hud_pill_button_owned(
+                                "grid-sort-btn",
+                                format!("Sort: {sort_label}"),
+                                theme,
+                                cx.listener(|this, _, _, cx| this.cycle_sort_order(cx)),
+                            ))
+                            .child(self.hud_pill_button(
+                                "grid-jump-btn",
+                                "Jump (Ctrl+K)",
+                                theme,
+                                cx.listener(|this, _, _, cx| this.open_quick_jump(cx)),
+                            ))
+                            .child(self.hud_pill_button(
+                                "grid-open-btn",
+                                "Open (Ctrl+O)",
+                                theme,
+                                cx.listener(|this, _, _, _| this.trigger_open_file_dialog()),
+                            ))
+                            .child(self.hud_pill_button(
+                                "grid-close-btn",
+                                "Close (Esc)",
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.grid.visible = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("lumen-grid-body")
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        cx.stop_propagation();
+                        let dy = match event.delta {
+                            ScrollDelta::Lines(p) => -p.y * 64.0,
+                            ScrollDelta::Pixels(p) => -p.y.as_f32(),
+                        };
+                        this.grid.scroll_by(
+                            dy,
+                            this.entries.len(),
+                            this.last_window_content_logical.0,
+                            this.last_window_content_logical.1,
+                        );
+                        this.request_grid_thumbnails();
+                        cx.notify();
+                    }))
+                    .when(total == 0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .text_color(theme.text_muted)
+                                .child("No images loaded. Press Ctrl+O to open files."),
+                        )
+                    })
+                    .children(cards.into_iter().map(
+                        move |(idx, name, left_px, top_px, thumb, is_selected, is_active)| {
+                            let border_color = if is_selected {
+                                theme.accent
+                            } else if is_active {
+                                theme.text_muted
+                            } else {
+                                theme.border
+                            };
+                            let border_w = if is_selected { px(2.0) } else { px(1.0) };
+                            div()
+                                .id(("grid-cell", idx))
+                                .absolute()
+                                .left(px(left_px))
+                                .top(px(top_px))
+                                .w(px(cell_w))
+                                .h(px(GridViewState::CELL_H))
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .bg(theme.surface_solid)
+                                .border(border_w)
+                                .border_color(border_color)
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.grid.visible = false;
+                                    this.navigate_to(idx, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(GridViewState::THUMB_H))
+                                        .bg(theme.canvas_bg)
+                                        .overflow_hidden()
+                                        .when_some(thumb, |el, (img, tw, th)| {
+                                            el.child(
+                                                canvas(
+                                                    |bounds, _, _| bounds,
+                                                    move |bounds, _, window, _| {
+                                                        let bw = bounds.size.width.as_f32();
+                                                        let bh = bounds.size.height.as_f32();
+                                                        let sw = tw.max(1) as f32;
+                                                        let sh = th.max(1) as f32;
+                                                        let s = (bw / sw).min(bh / sh);
+                                                        let dw = sw * s;
+                                                        let dh = sh * s;
+                                                        let ox =
+                                                            bounds.origin.x + px((bw - dw) * 0.5);
+                                                        let oy =
+                                                            bounds.origin.y + px((bh - dh) * 0.5);
+                                                        let target = Bounds::new(
+                                                            point(ox, oy),
+                                                            size(px(dw), px(dh)),
+                                                        );
+                                                        let _ = window.paint_image(
+                                                            bounds,
+                                                            target,
+                                                            Corners::default(),
+                                                            img.clone(),
+                                                            0,
+                                                            false,
+                                                        );
+                                                    },
+                                                )
+                                                .size_full(),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(GridViewState::LABEL_H))
+                                        .px(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .text_xs()
+                                        .text_color(if is_selected {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(name),
+                                )
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_modal(
+        &self,
+        modal: &ModalKind,
+        theme: LumenTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let backdrop = div()
+            .id("lumen-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(72.0))
+            .bg(Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.0,
+                a: 0.52,
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.modal = None;
+                cx.notify();
+            }));
+
+        let card = match modal {
+            ModalKind::CommandPalette { query, selected } => {
+                let matches = filter_commands(query);
+                let sel = (*selected).min(matches.len().saturating_sub(1));
+                let win_start = sel.saturating_sub(5);
+                let win_end = (win_start + 10).min(matches.len());
+
+                div()
+                    .id("palette-card")
+                    .w(px(520.0))
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .bg(theme.surface_solid)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(44.0))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if query.is_empty() {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .child(if query.is_empty() {
+                                        "Type a command…".to_string()
+                                    } else {
+                                        format!("{query}▏")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child("Command Palette"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when(matches.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .p(px(12.0))
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child("No matching commands"),
+                                )
+                            })
+                            .children(matches[win_start..win_end].iter().enumerate().map(
+                                |(offset, &cmd_idx)| {
+                                    let row_idx = win_start + offset;
+                                    let def = PALETTE_COMMANDS[cmd_idx];
+                                    let is_sel = row_idx == sel;
+                                    let cmd = def.id;
+                                    div()
+                                        .id(("palette-row", cmd_idx))
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .bg(if is_sel {
+                                            theme.surface_hover
+                                        } else {
+                                            theme.surface_solid
+                                        })
+                                        .when(is_sel, |el| {
+                                            el.border_1().border_color(theme.accent)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.execute_palette_command(cmd, window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.text_muted)
+                                                        .child(def.category),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.text_primary)
+                                                        .child(def.label),
+                                                ),
+                                        )
+                                        .when(!def.shortcut.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .child(def.shortcut),
+                                            )
+                                        })
+                                },
+                            )),
+                    )
+            }
+            ModalKind::QuickJump { query, selected } => {
+                let matches = filter_entries(&self.entries, query);
+                let sel = (*selected).min(matches.len().saturating_sub(1));
+                let win_start = sel.saturating_sub(5);
+                let win_end = (win_start + 10).min(matches.len());
+
+                div()
+                    .id("jump-card")
+                    .w(px(500.0))
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .bg(theme.surface_solid)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(44.0))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if query.is_empty() {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .child(if query.is_empty() {
+                                        "Jump to image by filename…".to_string()
+                                    } else {
+                                        format!("{query}▏")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(format!("{} / {}", matches.len(), self.entries.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when(matches.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .p(px(12.0))
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child("No matching images"),
+                                )
+                            })
+                            .children(matches[win_start..win_end].iter().enumerate().map(
+                                |(offset, &entry_idx)| {
+                                    let row_idx = win_start + offset;
+                                    let entry = &self.entries[entry_idx];
+                                    let is_sel = row_idx == sel;
+                                    div()
+                                        .id(("jump-row", entry_idx))
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .bg(if is_sel {
+                                            theme.surface_hover
+                                        } else {
+                                            theme.surface_solid
+                                        })
+                                        .when(is_sel, |el| {
+                                            el.border_1().border_color(theme.accent)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.modal = None;
+                                            this.grid.visible = false;
+                                            this.navigate_to(entry_idx, window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_primary)
+                                                .child(entry.file_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child(format!("#{}", entry_idx + 1)),
+                                        )
+                                },
+                            )),
+                    )
+            }
+            ModalKind::OpenWith {
+                path,
+                apps,
+                selected,
+                loading,
+            } => {
+                let sel = (*selected).min(apps.len().saturating_sub(1));
+                div()
+                    .id("open-with-card")
+                    .w(px(460.0))
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .bg(theme.surface_solid)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(42.0))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("Open With…"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(
+                                        path.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when(*loading, |el| {
+                                el.child(
+                                    div()
+                                        .p(px(12.0))
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child("Scanning installed applications…"),
+                                )
+                            })
+                            .when(!loading && apps.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .p(px(12.0))
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child("No other applications registered for this format."),
+                                )
+                            })
+                            .children(apps.iter().take(10).enumerate().map(|(i, app)| {
+                                let is_sel = i == sel;
+                                let name = app.name.clone();
+                                let exec = app.exec.clone();
+                                let target = path.clone();
+                                let subtitle = app.generic_name.clone().unwrap_or_default();
+                                div()
+                                    .id(("open-with-row", i))
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .bg(if is_sel {
+                                        theme.surface_hover
+                                    } else {
+                                        theme.surface_solid
+                                    })
+                                    .when(is_sel, |el| el.border_1().border_color(theme.accent))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.cmd_tx.send(UiCommand::LaunchOpenWithApp {
+                                            name: name.clone(),
+                                            exec: exec.clone(),
+                                            path: target.clone(),
+                                        });
+                                        this.modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.text_primary)
+                                            .child(app.name.clone()),
+                                    )
+                                    .when(!subtitle.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child(subtitle),
+                                        )
+                                    })
+                            })),
+                    )
+            }
+            ModalKind::ShortcutsHelp => div()
+                .id("shortcuts-card")
+                .w(px(760.0))
+                .rounded(px(12.0))
+                .overflow_hidden()
+                .bg(theme.surface_solid)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .h(px(44.0))
+                        .px(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child("Keyboard Shortcuts"),
+                        )
+                        .child(self.hud_pill_button(
+                            "help-close-btn",
+                            "Close (Esc)",
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.modal = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .p(px(16.0))
+                        .flex()
+                        .gap(px(20.0))
+                        .children(SHORTCUT_GROUPS.iter().map(|(group, items)| {
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .child(*group),
+                                )
+                                .children(items.iter().map(|(label, keys)| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_primary)
+                                                .child(*label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child(*keys),
+                                        )
+                                }))
+                        })),
+                ),
+        };
+
+        backdrop.child(card).into_any_element()
     }
 
     fn render_filmstrip(
@@ -2727,7 +4148,11 @@ impl Focusable for LumenViewer {
 
 impl Render for LumenViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme_kind.palette().with_accent(self.portal_accent);
+        let theme = self
+            .theme_kind
+            .palette()
+            .with_accent(self.portal_accent)
+            .with_checkerboard(self.config.checkerboard_style);
         let decorations = window.window_decorations();
         let is_maximized_or_fs = window.is_maximized() || window.is_fullscreen();
         let use_csd_frame = matches!(decorations, Decorations::Client { .. }) && !is_maximized_or_fs;
@@ -3174,7 +4599,24 @@ impl Render for LumenViewer {
                             div()
                                 .text_sm()
                                 .text_color(theme.text_muted)
-                                .child("Drop an image file here or pass a path on the command line"),
+                                .child("Drop image files here, pass paths on the CLI, or press Ctrl+O"),
+                        )
+                        .child(
+                            div()
+                                .id("empty-open-btn")
+                                .mt(px(8.0))
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(theme.accent)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.accent_text)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.trigger_open_file_dialog();
+                                }))
+                                .child("Open Image…"),
                         ),
                 )
             })
@@ -3214,7 +4656,13 @@ impl Render for LumenViewer {
                 el.child(self.render_toast(&toast, theme, cx))
             })
             .when_some(inspector_el, |el, panel| el.child(panel))
-            .when_some(filmstrip_el, |el, strip| el.child(strip));
+            .when_some(filmstrip_el, |el, strip| el.child(strip))
+            .when(self.grid.visible, |el| {
+                el.child(self.render_grid_overview(theme, content_w, content_h, cx))
+            })
+            .when_some(self.modal.clone(), |el, modal| {
+                el.child(self.render_modal(&modal, theme, cx))
+            });
 
         div()
             .id("lumen-root")
@@ -3224,13 +4672,17 @@ impl Render for LumenViewer {
                 style.border_2().border_color(theme.accent)
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                if let Some(first) = paths.paths().first() {
-                    if this.compare.is_some() {
-                        let key = ImageKey::from_path_only(first.clone());
-                        this.load_compare_b_key(key, None, cx);
-                    } else {
-                        let _ = this.cmd_tx.send(UiCommand::OpenPath(first.clone()));
-                    }
+                let dropped = paths.paths();
+                if dropped.is_empty() {
+                    return;
+                }
+                if this.compare.is_some() {
+                    let key = ImageKey::from_path_only(dropped[0].clone());
+                    this.load_compare_b_key(key, None, cx);
+                } else if dropped.len() > 1 {
+                    let _ = this.cmd_tx.send(UiCommand::OpenPaths(dropped.to_vec()));
+                } else {
+                    let _ = this.cmd_tx.send(UiCommand::OpenPath(dropped[0].clone()));
                 }
             }))
             .size_full()
