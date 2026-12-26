@@ -46,6 +46,40 @@ pub trait TileSource: Send + Sync {
     /// Reads exact RGBA8 pixel values in `[x..x+w, y..y+h]` for the Color Picker loupe.
     fn sample_region(&self, x: u32, y: u32, w: u32, h: u32) -> Option<Vec<[u8; 4]>>;
 
+    /// Reads exact RGBA8 pixel values in post-transform display space; out-of-bounds pixels are `[0, 0, 0, 0]`.
+    fn sample_region_transformed(
+        &self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        _transform: TransformState,
+    ) -> Option<Vec<[u8; 4]>> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut out = vec![[0u8; 4]; (w as usize).saturating_mul(h as usize)];
+        let (nw, nh) = self.native_size();
+        for dy in 0..h as i32 {
+            let sy = y + dy;
+            if sy < 0 || sy >= nh as i32 {
+                continue;
+            }
+            for dx in 0..w as i32 {
+                let sx = x + dx;
+                if sx < 0 || sx >= nw as i32 {
+                    continue;
+                }
+                if let Some(px) = self.sample_region(sx as u32, sy as u32, 1, 1)
+                    && let Some(first) = px.first()
+                {
+                    out[(dy as usize) * (w as usize) + (dx as usize)] = *first;
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// Estimated RAM footprint in bytes used for bounded LRU eviction.
     fn estimated_bytes(&self) -> usize;
 

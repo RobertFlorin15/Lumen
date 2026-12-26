@@ -517,6 +517,107 @@ pub enum ClipboardPayload {
     FileUri(PathBuf),
 }
 
+/// A magnified square RGBA8 pixel patch centered on `(center_x, center_y)` for the Color Picker loupe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PixelSamplePatch {
+    pub center_x: u32,
+    pub center_y: u32,
+    pub side: u32,
+    pub pixels: Vec<[u8; 4]>,
+    pub center_rgba: [u8; 4],
+}
+
+impl PixelSamplePatch {
+    pub fn hex_rgb(&self) -> String {
+        let [r, g, b, _] = self.center_rgba;
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
+
+    pub fn css_rgb(&self) -> String {
+        let [r, g, b, _] = self.center_rgba;
+        format!("rgb({r}, {g}, {b})")
+    }
+
+    pub fn css_hsl(&self) -> String {
+        let [r8, g8, b8, _] = self.center_rgba;
+        let r = r8 as f32 / 255.0;
+        let g = g8 as f32 / 255.0;
+        let b = b8 as f32 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        let l = (max + min) * 0.5;
+        let (h, s) = if delta < 1e-6 {
+            (0.0, 0.0)
+        } else {
+            let s = delta / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6);
+            let h = if (max - r).abs() < 1e-6 {
+                60.0 * (((g - b) / delta).rem_euclid(6.0))
+            } else if (max - g).abs() < 1e-6 {
+                60.0 * (((b - r) / delta) + 2.0)
+            } else {
+                60.0 * (((r - g) / delta) + 4.0)
+            };
+            (h, s)
+        };
+        format!(
+            "hsl({}, {}%, {}%)",
+            h.round() as i32,
+            (s * 100.0).round() as i32,
+            (l * 100.0).round() as i32
+        )
+    }
+}
+
+/// Visual layout for dual-image Compare Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompareLayout {
+    SideBySide,
+    #[default]
+    SplitSlider,
+}
+
+/// Aspect ratio presets for non-destructive quick cropping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CropAspect {
+    #[default]
+    Free,
+    Square1x1,
+    Ratio4x3,
+    Ratio3x2,
+    Ratio16x9,
+}
+
+impl CropAspect {
+    pub const ALL: [CropAspect; 5] = [
+        Self::Free,
+        Self::Square1x1,
+        Self::Ratio4x3,
+        Self::Ratio3x2,
+        Self::Ratio16x9,
+    ];
+
+    pub fn ratio(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Free => None,
+            Self::Square1x1 => Some((1, 1)),
+            Self::Ratio4x3 => Some((4, 3)),
+            Self::Ratio3x2 => Some((3, 2)),
+            Self::Ratio16x9 => Some((16, 9)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Square1x1 => "1:1",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio3x2 => "3:2",
+            Self::Ratio16x9 => "16:9",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
     pub entries: usize,
@@ -526,4 +627,32 @@ pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_sample_formats_hex_rgb_hsl() {
+        let patch = PixelSamplePatch {
+            center_x: 0,
+            center_y: 0,
+            side: 1,
+            pixels: vec![[255, 0, 128, 255]],
+            center_rgba: [255, 0, 128, 255],
+        };
+        assert_eq!(patch.hex_rgb(), "#FF0080");
+        assert_eq!(patch.css_rgb(), "rgb(255, 0, 128)");
+        assert_eq!(patch.css_hsl(), "hsl(330, 100%, 50%)");
+
+        let gray = PixelSamplePatch {
+            center_x: 0,
+            center_y: 0,
+            side: 1,
+            pixels: vec![[128, 128, 128, 255]],
+            center_rgba: [128, 128, 128, 255],
+        };
+        assert_eq!(gray.css_hsl(), "hsl(0, 0%, 50%)");
+    }
 }

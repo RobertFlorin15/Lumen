@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub struct GenerationTracker {
     nav_gen: AtomicU64,
     tile_gen: AtomicU64,
+    sample_gen: AtomicU64,
+    compare_gen: AtomicU64,
     shutdown: AtomicBool,
 }
 
@@ -36,6 +38,22 @@ impl GenerationTracker {
 
     pub fn set_tile(&self, value: u64) {
         self.tile_gen.fetch_max(value, Ordering::AcqRel);
+    }
+
+    pub fn current_sample(&self) -> u64 {
+        self.sample_gen.load(Ordering::Acquire)
+    }
+
+    pub fn set_sample(&self, value: u64) {
+        self.sample_gen.fetch_max(value, Ordering::AcqRel);
+    }
+
+    pub fn current_compare(&self) -> u64 {
+        self.compare_gen.load(Ordering::Acquire)
+    }
+
+    pub fn set_compare(&self, value: u64) {
+        self.compare_gen.fetch_max(value, Ordering::AcqRel);
     }
 
     pub fn shutdown(&self) {

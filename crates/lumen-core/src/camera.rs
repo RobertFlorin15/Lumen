@@ -1,4 +1,4 @@
-use crate::types::{TileCoord, TransformState};
+use crate::types::{CropRect, TileCoord, TransformState};
 
 /// Minimum allowed zoom in device pixels per source image pixel (5%).
 pub const MIN_ZOOM: f32 = 0.05;
@@ -386,6 +386,89 @@ impl ViewportCamera {
         let lh = (tile_h as f32 / virt_h) * disp_h;
         (lx, ly, lw, lh)
     }
+
+    /// Maps a viewport-local logical cursor position to an integer pixel coordinate in
+    /// post-transform image space, returning `None` when outside the image bounds.
+    pub fn cursor_to_image_pixel(
+        &self,
+        cursor_logical: (f32, f32),
+        viewport_logical: (f32, f32),
+        scale_factor: f32,
+        native_size: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let (eff_w, eff_h) = self.effective_image_size(native_size);
+        if eff_w == 0 || eff_h == 0 {
+            return None;
+        }
+        let (ix, iy, dw, dh) = self.image_rect_logical(viewport_logical, scale_factor, native_size);
+        if dw <= 0.0 || dh <= 0.0 {
+            return None;
+        }
+        let u = (cursor_logical.0 - ix) / dw;
+        let v = (cursor_logical.1 - iy) / dh;
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+            return None;
+        }
+        let px = (u * eff_w as f32).floor().clamp(0.0, (eff_w - 1) as f32) as u32;
+        let py = (v * eff_h as f32).floor().clamp(0.0, (eff_h - 1) as f32) as u32;
+        Some((px, py))
+    }
+
+    /// Maps a `CropRect` in post-transform image pixels to viewport-local logical `(x, y, w, h)`.
+    pub fn image_rect_to_viewport_logical(
+        &self,
+        rect: CropRect,
+        viewport_logical: (f32, f32),
+        scale_factor: f32,
+        native_size: (u32, u32),
+    ) -> (f32, f32, f32, f32) {
+        let (eff_w, eff_h) = self.effective_image_size(native_size);
+        if eff_w == 0 || eff_h == 0 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let (ix, iy, dw, dh) = self.image_rect_logical(viewport_logical, scale_factor, native_size);
+        let sx = dw / eff_w as f32;
+        let sy = dh / eff_h as f32;
+        (
+            ix + rect.x as f32 * sx,
+            iy + rect.y as f32 * sy,
+            rect.width as f32 * sx,
+            rect.height as f32 * sy,
+        )
+    }
+
+    /// Clamps a crop rectangle inside `bounds`, optionally enforcing an aspect ratio `(rw, rh)`.
+    pub fn clamp_crop_rect(
+        rect: CropRect,
+        bounds: (u32, u32),
+        aspect: Option<(u32, u32)>,
+    ) -> CropRect {
+        let (bw, bh) = (bounds.0.max(1), bounds.1.max(1));
+        let mut w = rect.width.clamp(1, bw);
+        let mut h = rect.height.clamp(1, bh);
+
+        if let Some((rw, rh)) = aspect
+            && rw > 0
+            && rh > 0
+        {
+            let target_ratio = rw as f32 / rh as f32;
+            let cur_ratio = w as f32 / h as f32;
+            if cur_ratio > target_ratio {
+                w = ((h as f32 * target_ratio).round() as u32).clamp(1, bw);
+            } else {
+                h = ((w as f32 / target_ratio).round() as u32).clamp(1, bh);
+            }
+        }
+
+        let x = rect.x.min(bw.saturating_sub(w));
+        let y = rect.y.min(bh.saturating_sub(h));
+        CropRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -491,5 +574,48 @@ mod tests {
         // With 1-tile overscan we should include surrounding tiles clamped to 0..8
         assert!(tiles.iter().all(|t| t.col < 8 && t.row < 8));
         assert!(tiles.iter().any(|t| t.col == 2 && t.row == 2));
+    }
+
+    #[test]
+    fn cursor_to_pixel_handles_fit_zoom_rotate_and_outside() {
+        let mut cam = ViewportCamera::default();
+        let vp = (1000.0, 800.0);
+        let native = (2000, 1000);
+        // At fit: disp_w=1000, disp_h=500, x=0, y=150
+        assert_eq!(cam.cursor_to_image_pixel((500.0, 400.0), vp, 1.0, native), Some((1000, 500)));
+        assert_eq!(cam.cursor_to_image_pixel((500.0, 50.0), vp, 1.0, native), None);
+
+        cam.transform.rotate_cw();
+        let p = cam.cursor_to_image_pixel((500.0, 400.0), vp, 1.0, native);
+        assert_eq!(p, Some((500, 1000)));
+    }
+
+    #[test]
+    fn crop_rect_projection_and_clamping() {
+        let cam = ViewportCamera::default();
+        let rect = CropRect {
+            x: 100,
+            y: 200,
+            width: 800,
+            height: 400,
+        };
+        let (lx, ly, lw, lh) =
+            cam.image_rect_to_viewport_logical(rect, (1000.0, 500.0), 1.0, (1000, 500));
+        assert!((lx - 100.0).abs() < 0.01 && (ly - 200.0).abs() < 0.01);
+        assert!((lw - 800.0).abs() < 0.01 && (lh - 400.0).abs() < 0.01);
+
+        let clamped = ViewportCamera::clamp_crop_rect(
+            CropRect {
+                x: 900,
+                y: 900,
+                width: 800,
+                height: 600,
+            },
+            (1000, 800),
+            Some((1, 1)),
+        );
+        assert_eq!(clamped.width, clamped.height);
+        assert!(clamped.x + clamped.width <= 1000);
+        assert!(clamped.y + clamped.height <= 800);
     }
 }
