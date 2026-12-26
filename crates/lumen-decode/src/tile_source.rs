@@ -79,6 +79,17 @@ impl TileSource for RasterTileSource {
         sample_bgra_region(self.width, self.height, &self.bgra, x, y, w, h)
     }
 
+    fn sample_region_transformed(
+        &self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        transform: TransformState,
+    ) -> Option<Vec<[u8; 4]>> {
+        sample_bgra_region_transformed(self.width, self.height, &self.bgra, x, y, w, h, transform)
+    }
+
     fn estimated_bytes(&self) -> usize {
         self.bgra.len()
     }
@@ -161,6 +172,18 @@ impl TileSource for AnimatedTileSource {
     fn sample_region(&self, x: u32, y: u32, w: u32, h: u32) -> Option<Vec<[u8; 4]>> {
         let first = self.frames.first()?;
         sample_bgra_region(self.width, self.height, &first.pixels, x, y, w, h)
+    }
+
+    fn sample_region_transformed(
+        &self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        transform: TransformState,
+    ) -> Option<Vec<[u8; 4]>> {
+        let first = self.frames.first()?;
+        sample_bgra_region_transformed(self.width, self.height, &first.pixels, x, y, w, h, transform)
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -375,6 +398,60 @@ fn sample_bgra_region(
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sample_bgra_region_transformed(
+    src_w: u32,
+    src_h: u32,
+    bgra: &[u8],
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    transform: TransformState,
+) -> Option<Vec<[u8; 4]>> {
+    if w == 0 || h == 0 || src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let (eff_w, eff_h) = transform.effective_size(src_w, src_h);
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let ew = eff_w as usize;
+    let eh = eff_h as usize;
+    let src_stride = sw * 4;
+    let mut out = vec![[0u8; 4]; (w as usize).saturating_mul(h as usize)];
+
+    for dy in 0..h as i32 {
+        let py_raw = y + dy;
+        if py_raw < 0 || py_raw >= eh as i32 {
+            continue;
+        }
+        let mut py = py_raw as usize;
+        if transform.flip_v {
+            py = eh - 1 - py;
+        }
+        for dx in 0..w as i32 {
+            let px_raw = x + dx;
+            if px_raw < 0 || px_raw >= ew as i32 {
+                continue;
+            }
+            let mut px = px_raw as usize;
+            if transform.flip_h {
+                px = ew - 1 - px;
+            }
+            let (sx, sy) = match transform.rotation {
+                RotationQuarter::Deg0 => (px, py),
+                RotationQuarter::Deg90 => (py, sh - 1 - px),
+                RotationQuarter::Deg180 => (sw - 1 - px, sh - 1 - py),
+                RotationQuarter::Deg270 => (sw - 1 - py, px),
+            };
+            let si = sy * src_stride + sx * 4;
+            let di = (dy as usize) * (w as usize) + (dx as usize);
+            out[di] = [bgra[si + 2], bgra[si + 1], bgra[si], bgra[si + 3]];
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +517,38 @@ mod tests {
             }
             let _ = src.native_size();
         }
+    }
+
+    #[test]
+    fn sample_transformed_handles_edges_and_rotation() {
+        let w = 3u32;
+        let h = 2u32;
+        let mut bgra = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                bgra.extend_from_slice(&[y as u8 * 100, x as u8 * 50, 200, 255]);
+            }
+        }
+        let t = TransformState {
+            rotation: RotationQuarter::Deg90,
+            flip_h: true,
+            flip_v: false,
+        };
+        let (ew, eh, expected) = apply_transform_bgra(w, h, &bgra, t);
+        let patch = sample_bgra_region_transformed(w, h, &bgra, -1, 0, 3, 3, t).unwrap();
+        // Top-left (-1, 0) is out of bounds -> transparent.
+        assert_eq!(patch[0], [0, 0, 0, 0]);
+        // (0, 0) in display space sits at index 1 in our patch.
+        let ei = 0;
+        assert_eq!(
+            patch[1],
+            [expected[ei + 2], expected[ei + 1], expected[ei], expected[ei + 3]]
+        );
+        // Bottom-right (1, 2) inside 2x3 image is index 2*3 + 2 = 8.
+        let ei2 = ((eh - 1) * ew + (ew - 1)) as usize * 4;
+        assert_eq!(
+            patch[8],
+            [expected[ei2 + 2], expected[ei2 + 1], expected[ei2], expected[ei2 + 3]]
+        );
     }
 }

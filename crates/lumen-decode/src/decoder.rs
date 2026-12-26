@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::ImageEncoder;
@@ -236,6 +236,55 @@ impl LumenDecoder {
         asset
             .source
             .render_viewport_frame(tw, th, TransformState::default(), false)
+    }
+
+    /// Encodes the full transformed source image as PNG bytes in memory for clipboard copy.
+    pub fn encode_png_bytes(
+        &self,
+        source: &dyn TileSource,
+        transform: TransformState,
+    ) -> Result<Vec<u8>, LumenError> {
+        let (nw, nh) = source.native_size();
+        let (ew, eh) = transform.effective_size(nw, nh);
+        let full = source.render_viewport_frame(ew, eh, transform, true)?;
+        let mut rgba = full.pixels.to_vec();
+        swap_rb_in_place(&mut rgba);
+        let mut out = Vec::new();
+        PngEncoder::new(&mut out)
+            .write_image(&rgba, full.width, full.height, ExtendedColorType::Rgba8)
+            .map_err(|e| LumenError::Export(format!("PNG encode failed: {e}")))?;
+        Ok(out)
+    }
+
+    /// Generates a non-colliding sibling path for non-destructive crop/copy export.
+    pub fn non_destructive_export_path(
+        original: &Path,
+        format: ExportFormat,
+        is_crop: bool,
+    ) -> PathBuf {
+        let parent = original.parent().unwrap_or_else(|| Path::new("."));
+        let stem = original
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image");
+        let ext = match format {
+            ExportFormat::Png => "png",
+            ExportFormat::Jpeg => "jpg",
+            ExportFormat::WebP => "webp",
+        };
+        let suffix = if is_crop { "crop" } else { "copy" };
+        let first = parent.join(format!("{stem}_{suffix}.{ext}"));
+        if first != original && !first.exists() {
+            return first;
+        }
+        for n in 2..10_000 {
+            let candidate = parent.join(format!("{stem}_{suffix}_{n}.{ext}"));
+            if candidate != original && !candidate.exists() {
+                return candidate;
+            }
+        }
+        parent.join(format!("{stem}_{suffix}_export.{ext}"))
     }
 }
 
@@ -664,7 +713,9 @@ impl ImageDecoder for LumenDecoder {
 
     fn export_crop(&self, source: &dyn TileSource, req: &ExportRequest) -> Result<(), LumenError> {
         let (nw, nh) = source.native_size();
-        let full = source.render_viewport_frame(nw, nh, req.transform, true)?;
+        // Use post-transform effective dimensions so rotated rectangular images are never downscaled!
+        let (ew, eh) = req.transform.effective_size(nw, nh);
+        let full = source.render_viewport_frame(ew, eh, req.transform, true)?;
         let (tw, th, rgba_buf) = {
             let mut v = full.pixels.to_vec();
             swap_rb_in_place(&mut v);
@@ -879,5 +930,52 @@ mod tests {
         );
         let res = LumenDecoder::new().decode(&req, &tok);
         assert!(matches!(res, Err(LumenError::Cancelled)));
+    }
+
+    #[test]
+    fn export_crop_preserves_rotated_rectangular_dimensions_and_png_clipboard() {
+        let src = RasterTileSource::new(40, 20, [10, 20, 200, 255].repeat(40 * 20));
+        let mut transform = TransformState::default();
+        transform.rotate_cw(); // now 20x40
+
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let orig = std::env::temp_dir().join(format!("lumen_crop_test_{nanos}.png"));
+        let out_path = LumenDecoder::non_destructive_export_path(&orig, ExportFormat::Png, true);
+        assert_ne!(out_path, orig);
+
+        let dec = LumenDecoder::new();
+        dec.export_crop(
+            &src,
+            &ExportRequest {
+                output_path: out_path.clone(),
+                format: ExportFormat::Png,
+                quality: 92,
+                crop: Some(lumen_core::CropRect {
+                    x: 2,
+                    y: 4,
+                    width: 16,
+                    height: 30,
+                }),
+                transform,
+            },
+        )
+        .unwrap();
+
+        let dims = image::ImageReader::open(&out_path)
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(dims, (16, 30));
+
+        let next_path = LumenDecoder::non_destructive_export_path(&orig, ExportFormat::Png, true);
+        assert_ne!(next_path, out_path);
+
+        let png_bytes = dec.encode_png_bytes(&src, transform).unwrap();
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let _ = fs::remove_file(&out_path);
     }
 }

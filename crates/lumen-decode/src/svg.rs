@@ -222,6 +222,44 @@ impl TileSource for SvgTileSource {
         )
     }
 
+    fn sample_region_transformed(
+        &self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        transform: TransformState,
+    ) -> Option<Vec<[u8; 4]>> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let sx = self.base_width as f32 / self.tree.size().width().max(1.0);
+        let sy = self.base_height as f32 / self.tree.size().height().max(1.0);
+        let frame = self
+            .render_region(w, h, sx, sy, transform, x as f32, y as f32)
+            .ok()?;
+        let (eff_w, eff_h) = transform.effective_size(self.base_width, self.base_height);
+        let mut out = vec![[0u8; 4]; (w as usize).saturating_mul(h as usize)];
+        let chunks = frame.pixels.as_chunks::<4>().0;
+        for dy in 0..h as i32 {
+            let py = y + dy;
+            if py < 0 || py >= eff_h as i32 {
+                continue;
+            }
+            for dx in 0..w as i32 {
+                let px = x + dx;
+                if px < 0 || px >= eff_w as i32 {
+                    continue;
+                }
+                let idx = (dy as usize) * (w as usize) + (dx as usize);
+                if let Some(p) = chunks.get(idx) {
+                    out[idx] = [p[2], p[1], p[0], p[3]];
+                }
+            }
+        }
+        Some(out)
+    }
+
     fn estimated_bytes(&self) -> usize {
         self.source_bytes_len.max(64 * 1024)
     }
