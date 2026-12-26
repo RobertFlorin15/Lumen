@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.lumen.Lumen</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Lumen</name>
+  <summary>Ultra-fast GPU-accelerated Linux image viewer</summary>
+  <description>
+    <p>
+      Lumen is a fast, native Linux image viewer built in Rust with GPUI 0.3 for
+      GNOME on Wayland (with optional X11 support). It prioritizes instant startup,
+      120 Hz panning and zooming, accurate ICC color management, and keyboard-first
+      workflows.
+    </p>
+    <ul>
+      <li>Fast pure-Rust SIMD decoding for JPEG, PNG/APNG, WebP, GIF, SVG/SVGZ, JPEG XL, AVIF, and camera RAW</li>
+      <li>Two-tier GPU atlas-aware rendering with 512x512 tiling and optional pixel grid overlay</li>
+      <li>Virtualized filmstrip backed by the Freedesktop shared thumbnail cache</li>
+      <li>Side-by-side and split-slider Compare Mode with synced pan and zoom</li>
+      <li>Live GPU-painted RGB/Luminance histogram, EXIF inspector, 11x11 color picker, and non-destructive crop export</li>
+      <li>Live GNOME desktop color-scheme and accent-color sync via Freedesktop Portals</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.lumen.Lumen.desktop</launchable>
+  <url type="homepage">https://github.com/RobertFlorin15/Lumen</url>
+  <url type="bugtracker">https://github.com/RobertFlorin15/Lumen/issues</url>
+  <developer id="io.github.robertflorin15">
+    <name>Robert Florin</name>
+  </developer>
+  <categories>
+    <category>Graphics</category>
+    <category>Photography</category>
+    <category>Viewer</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-26">
+      <description>
+        <p>Initial release featuring Phases 1 through 4: ultra-fast viewer, Tier-2 tiling, extended codecs, filmstrip, compare mode, EXIF/histogram inspector, color picker, non-destructive crop, live GNOME portal sync, and benchmarking suite.</p>
+      </description>
+    </release>
+  </releases>
+</component>
