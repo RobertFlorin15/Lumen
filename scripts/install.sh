@@ -74,15 +74,39 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 if [[ "$SET_DEFAULT" -eq 1 ]]; then
+    MIME_LINE="$(grep '^MimeType=' "${REPO_ROOT}/assets/io.github.lumen.Lumen.desktop" | sed 's/^MimeType=//')"
+    IFS=';' read -ra MIMES <<< "$MIME_LINE"
     if command -v xdg-mime >/dev/null 2>&1; then
-        MIME_LINE="$(grep '^MimeType=' "${REPO_ROOT}/assets/io.github.lumen.Lumen.desktop" | sed 's/^MimeType=//')"
-        IFS=';' read -ra MIMES <<< "$MIME_LINE"
         for mime in "${MIMES[@]}"; do
             [[ -n "$mime" ]] && xdg-mime default io.github.lumen.Lumen.desktop "$mime"
         done
         echo "Registered io.github.lumen.Lumen.desktop as default for ${#MIMES[@]} image MIME types."
     else
         echo "Warning: xdg-mime not found; skipping default MIME registration." >&2
+    fi
+
+    if command -v flatpak >/dev/null 2>&1; then
+        FLATPAK_APPS="$(
+            {
+                flatpak permission-list 2>/dev/null \
+                    | awk -F'\t' '$1 == "desktop-used-apps" && $2 ~ /^image\// && $3 != "" { print $3 }'
+                flatpak list --app --columns=application 2>/dev/null \
+                    | grep -iE 'browser|firefox|chrome|chromium|brave|vivaldi|librewolf|epiphany|zen|opera|edge' || true
+            } | sort -u
+        )"
+        if [[ -n "$FLATPAK_APPS" ]]; then
+            UPDATED_APPS=()
+            while IFS= read -r app_id; do
+                [[ -z "$app_id" ]] && continue
+                for mime in "${MIMES[@]}"; do
+                    [[ -n "$mime" ]] && flatpak permission-set desktop-used-apps "$mime" "$app_id" io.github.lumen.Lumen 3 3 || true
+                done
+                UPDATED_APPS+=("$app_id")
+            done <<< "$FLATPAK_APPS"
+            if [[ "${#UPDATED_APPS[@]}" -gt 0 ]]; then
+                echo "Updated Flatpak desktop-used-apps portal defaults for: ${UPDATED_APPS[*]}"
+            fi
+        fi
     fi
 fi
 
