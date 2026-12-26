@@ -1,0 +1,33 @@
+[package]
+name = "lumen-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "lumen"
+path = "src/main.rs"
+
+[features]
+default = ["wayland", "cms-moxcms"]
+wayland = ["gpui_platform/wayland", "lumen-interop/wayland"]
+x11 = ["gpui_platform/x11", "lumen-interop/x11"]
+
+cms-moxcms = ["lumen-decode/cms-moxcms"]
+cms-qcms = ["lumen-decode/cms-qcms"]
+cms-lcms2 = ["lumen-decode/cms-lcms2"]
+
+formats-full = ["lumen-decode/svg", "lumen-decode/jxl", "lumen-decode/avif", "lumen-decode/raw"]
+
+[dependencies]
+lumen-core.workspace = true
+lumen-decode.workspace = true
+lumen-interop.workspace = true
+lumen-ui.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+flume.workspace = true
+parking_lot.workspace = true
+lexopt.workspace = true
