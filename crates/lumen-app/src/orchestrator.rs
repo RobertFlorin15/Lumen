@@ -112,10 +112,26 @@ impl Ord for PrioritizedJob {
     }
 }
 
+const MAX_CONCURRENT_PREFETCH: usize = 2;
+
 struct QueueState {
     heap: BinaryHeap<PrioritizedJob>,
     seq: u64,
+    in_flight_prefetch: usize,
     shutdown: bool,
+}
+
+struct PrefetchSlotGuard<'a> {
+    shared: &'a (Mutex<QueueState>, Condvar),
+}
+
+impl Drop for PrefetchSlotGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.shared;
+        let mut guard = lock.lock();
+        guard.in_flight_prefetch = guard.in_flight_prefetch.saturating_sub(1);
+        cvar.notify_one();
+    }
 }
 
 struct DecodePool {
@@ -130,14 +146,14 @@ impl DecodePool {
         event_tx: Sender<BackendEvent>,
     ) -> Self {
         let num_workers = thread::available_parallelism()
-            .map(|n| (n.get() / 2).max(2))
-            .unwrap_or(2)
-            .min(8);
+            .map(|n| (n.get() / 4).clamp(2, 4))
+            .unwrap_or(2);
 
         let state = Arc::new((
             Mutex::new(QueueState {
                 heap: BinaryHeap::new(),
                 seq: 0,
+                in_flight_prefetch: 0,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -155,19 +171,34 @@ impl DecodePool {
                     let decoder = LumenDecoder::new();
                     let interop = LinuxDesktopInterop::new();
                     loop {
-                        let task = {
+                        let (task, is_prefetch) = {
                             let (lock, cvar) = &*shared;
                             let mut guard = lock.lock();
                             loop {
                                 if guard.shutdown {
                                     return;
                                 }
-                                if let Some(job) = guard.heap.pop() {
-                                    break job.task;
+                                if let Some(top) = guard.heap.peek() {
+                                    if top.priority == JobPriority::P3Prefetch
+                                        && guard.in_flight_prefetch >= MAX_CONCURRENT_PREFETCH
+                                    {
+                                        cvar.wait(&mut guard);
+                                        continue;
+                                    }
+                                    if let Some(job) = guard.heap.pop() {
+                                        let is_pf = job.priority == JobPriority::P3Prefetch;
+                                        if is_pf {
+                                            guard.in_flight_prefetch += 1;
+                                        }
+                                        break (job.task, is_pf);
+                                    }
                                 }
                                 cvar.wait(&mut guard);
                             }
                         };
+                        let _pf_guard = is_prefetch.then_some(PrefetchSlotGuard {
+                            shared: &shared,
+                        });
                         Self::execute_task(&decoder, &interop, &cache, &generations, &event_tx, task);
                     }
                 })
@@ -261,12 +292,14 @@ impl DecodePool {
                     None
                 };
 
+                let (nw, nh) = asset.source.native_size();
+                let (fit_w, fit_h) = fit_within_bounds(nw, nh, viewport_px.0, viewport_px.1);
                 let frame = if let Some(first) = animation_frames.as_ref().and_then(|s| s.first()) {
                     first.clone()
                 } else if transform.is_identity()
                     && let Some(init) = &asset.initial_frame
-                    && init.width >= viewport_px.0.saturating_mul(9) / 10
-                    && init.height >= viewport_px.1.saturating_mul(9) / 10
+                    && init.width >= fit_w.saturating_mul(9) / 10
+                    && init.height >= fit_h.saturating_mul(9) / 10
                 {
                     init.clone()
                 } else {
@@ -276,7 +309,10 @@ impl DecodePool {
                         transform,
                         high_quality,
                     ) {
-                        Ok(f) => f,
+                        Ok(f) => {
+                            cache.refresh_usage(&key);
+                            f
+                        }
                         Err(err) => {
                             let _ = event_tx.send(BackendEvent::DecodeFailed {
                                 key,
@@ -379,6 +415,7 @@ impl DecodePool {
                 let Ok(frame) = asset.source.render_tile_transformed(coord, transform) else {
                     return;
                 };
+                cache.refresh_usage(&key);
                 if generations.current_nav() != nav_gen || generations.current_tile() != tile_gen {
                     return;
                 }
@@ -510,6 +547,7 @@ impl DecodePool {
                 ) else {
                     return;
                 };
+                cache.refresh_usage(&key);
                 let center_idx = (half as usize) * (side as usize) + (half as usize);
                 let center_rgba = pixels.get(center_idx).copied().unwrap_or([0, 0, 0, 0]);
                 if generations.current_sample() != sample_gen {
@@ -566,6 +604,7 @@ impl DecodePool {
                 };
                 match decoder.export_crop(asset.source.as_ref(), &req) {
                     Ok(()) => {
+                        cache.refresh_usage(&key);
                         let _ = event_tx.send(BackendEvent::ExportCompleted { output_path });
                     }
                     Err(e) => {
@@ -790,7 +829,6 @@ impl Drop for ThumbPool {
 pub struct Orchestrator {
     generations: Arc<GenerationTracker>,
     _pool: Arc<DecodePool>,
-    _thumb_pool: Arc<ThumbPool>,
     _coord_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -806,10 +844,6 @@ impl Orchestrator {
         let initial_nav = generations.next_nav();
         let pool = Arc::new(DecodePool::start(
             Arc::clone(&cache),
-            Arc::clone(&generations),
-            event_tx.clone(),
-        ));
-        let thumb_pool = Arc::new(ThumbPool::start(
             Arc::clone(&generations),
             event_tx.clone(),
         ));
@@ -832,7 +866,6 @@ impl Orchestrator {
         }
 
         let pool_for_coord = Arc::clone(&pool);
-        let thumb_for_coord = Arc::clone(&thumb_pool);
         let gen_for_coord = Arc::clone(&generations);
         let coord_handle = thread::Builder::new()
             .name("lumen-coordinator".into())
@@ -843,7 +876,6 @@ impl Orchestrator {
                     initial_viewport_px,
                     initial_nav,
                     pool_for_coord,
-                    thumb_for_coord,
                     cache,
                     gen_for_coord,
                     event_tx,
@@ -855,7 +887,6 @@ impl Orchestrator {
         Self {
             generations,
             _pool: pool,
-            _thumb_pool: thumb_pool,
             _coord_handle: Some(coord_handle),
         }
     }
@@ -889,7 +920,6 @@ fn run_coordinator(
     initial_viewport_px: (u32, u32),
     initial_nav: u64,
     pool: Arc<DecodePool>,
-    thumb_pool: Arc<ThumbPool>,
     cache: Arc<LruImageCache>,
     generations: Arc<GenerationTracker>,
     event_tx: Sender<BackendEvent>,
@@ -899,20 +929,15 @@ fn run_coordinator(
     let interop = LinuxDesktopInterop::new();
     let (fs_tx, fs_rx) = flume::unbounded::<()>();
 
+    let mut thumb_pool: Option<ThumbPool> = None;
     let mut entries: Vec<FolderEntry> = Vec::new();
     let mut active_index: Option<usize> = None;
     let mut compare_key: Option<ImageKey> = None;
     let mut last_dir = 1_i32;
     let mut active_viewport = initial_viewport_px;
     let mut _watch_handle: Option<WatchHandle> = None;
-
-    // Deferred off the cold-startup critical path: subscribe to live GNOME portal appearance.
-    let portal_tx = event_tx.clone();
-    let _portal_handle = interop
-        .subscribe_portal_appearance(Box::new(move |appearance| {
-            let _ = portal_tx.send(BackendEvent::PortalAppearanceChanged(appearance));
-        }))
-        .ok();
+    let mut _portal_handle: Option<WatchHandle> = None;
+    let mut deferred_started = false;
 
     let bind_directory = |dir: &Path,
                           focus_file: Option<&Path>,
@@ -963,17 +988,59 @@ fn run_coordinator(
             .ok();
     };
 
-    if let Some(dir) = target_dir.clone() {
-        bind_directory(
-            &dir,
-            initial_file.as_deref(),
-            initial_nav,
-            initial_file.is_none(),
-            last_dir,
-            active_viewport,
+    let subscribe_portal = |portal_handle: &mut Option<WatchHandle>| {
+        if portal_handle.is_none() {
+            let portal_tx = event_tx.clone();
+            *portal_handle = interop
+                .subscribe_portal_appearance(Box::new(move |appearance| {
+                    let _ = portal_tx.send(BackendEvent::PortalAppearanceChanged(appearance));
+                }))
+                .ok();
+        }
+    };
+
+    let start_deferred = |deferred_started: &mut bool,
+                          portal_handle: &mut Option<WatchHandle>,
+                          entries: &mut Vec<FolderEntry>,
+                          active_index: &mut Option<usize>,
+                          watch_handle: &mut Option<WatchHandle>,
+                          dir: Option<&Path>,
+                          focus_file: Option<&Path>,
+                          dir_hint: i32,
+                          vp: (u32, u32)| {
+        if *deferred_started {
+            return;
+        }
+        *deferred_started = true;
+        subscribe_portal(portal_handle);
+        if let Some(dir) = dir {
+            bind_directory(
+                dir,
+                focus_file,
+                initial_nav,
+                focus_file.is_none(),
+                dir_hint,
+                vp,
+                entries,
+                active_index,
+                watch_handle,
+            );
+        }
+    };
+
+    // Only run directory scan, prefetch, and portal subscription immediately when there is
+    // no initial file frame to present first.
+    if initial_file.is_none() {
+        start_deferred(
+            &mut deferred_started,
+            &mut _portal_handle,
             &mut entries,
             &mut active_index,
             &mut _watch_handle,
+            target_dir.as_deref(),
+            initial_file.as_deref(),
+            last_dir,
+            active_viewport,
         );
     }
 
@@ -988,7 +1055,24 @@ fn run_coordinator(
         };
 
         match msg {
+            CoordMsg::Ui(UiCommand::FirstFramePresented) => {
+                start_deferred(
+                    &mut deferred_started,
+                    &mut _portal_handle,
+                    &mut entries,
+                    &mut active_index,
+                    &mut _watch_handle,
+                    target_dir.as_deref(),
+                    initial_file.as_deref(),
+                    last_dir,
+                    active_viewport,
+                );
+            }
             CoordMsg::Ui(UiCommand::OpenPath(path)) => {
+                if !deferred_started {
+                    deferred_started = true;
+                    subscribe_portal(&mut _portal_handle);
+                }
                 let (new_dir, new_file) = split_target_path(Some(path));
                 target_dir = new_dir.clone();
                 compare_key = None;
@@ -1027,6 +1111,17 @@ fn run_coordinator(
                 viewport_px,
                 transform,
             }) => {
+                start_deferred(
+                    &mut deferred_started,
+                    &mut _portal_handle,
+                    &mut entries,
+                    &mut active_index,
+                    &mut _watch_handle,
+                    target_dir.as_deref(),
+                    initial_file.as_deref(),
+                    last_dir,
+                    active_viewport,
+                );
                 if let Some(prev) = active_index {
                     if index > prev {
                         last_dir = 1;
@@ -1140,8 +1235,22 @@ fn run_coordinator(
                     },
                 );
             }
-            CoordMsg::Ui(UiCommand::RequestThumbnails { entries, size }) => {
-                thumb_pool.replace_batch(entries, size);
+            CoordMsg::Ui(UiCommand::RequestThumbnails { entries: req_entries, size }) => {
+                start_deferred(
+                    &mut deferred_started,
+                    &mut _portal_handle,
+                    &mut entries,
+                    &mut active_index,
+                    &mut _watch_handle,
+                    target_dir.as_deref(),
+                    initial_file.as_deref(),
+                    last_dir,
+                    active_viewport,
+                );
+                let tp = thumb_pool.get_or_insert_with(|| {
+                    ThumbPool::start(Arc::clone(&generations), event_tx.clone())
+                });
+                tp.replace_batch(req_entries, size);
             }
             CoordMsg::Ui(UiCommand::RequestInspectorData { key, nav_gen }) => {
                 generations.set_nav(nav_gen);
@@ -1216,6 +1325,17 @@ fn run_coordinator(
                 }
             }
             CoordMsg::Ui(UiCommand::TrashCurrent { path }) => {
+                start_deferred(
+                    &mut deferred_started,
+                    &mut _portal_handle,
+                    &mut entries,
+                    &mut active_index,
+                    &mut _watch_handle,
+                    target_dir.as_deref(),
+                    initial_file.as_deref(),
+                    last_dir,
+                    active_viewport,
+                );
                 let filename = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1365,6 +1485,19 @@ fn schedule_prefetch(
             },
         );
     }
+}
+
+fn fit_within_bounds(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (src_w.max(1), src_h.max(1));
+    }
+    let scale = (max_w as f32 / src_w as f32)
+        .min(max_h as f32 / src_h as f32)
+        .min(1.0);
+    (
+        (src_w as f32 * scale).round().max(1.0) as u32,
+        (src_h as f32 * scale).round().max(1.0) as u32,
+    )
 }
 
 fn key_for_path(path: &Path) -> ImageKey {

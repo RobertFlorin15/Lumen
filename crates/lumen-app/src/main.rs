@@ -146,6 +146,114 @@ fn run_bench_scrub(dir: &Path) -> i32 {
     0
 }
 
+/// Pre-selects only the Vulkan ICD matching the GPU with a connected display (or `boot_vga=1`),
+/// avoiding slow probing of idle discrete GPUs (e.g. hybrid Intel + NVIDIA) during cold startup.
+///
+/// Must be called strictly on the main thread before spawning any threads.
+#[cfg(target_os = "linux")]
+fn configure_vulkan_icd_fast_path() {
+    const OVERRIDE_VARS: &[&str] = &[
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+        "GPUI_DEVICE_ID",
+        "DRI_PRIME",
+        "__NV_PRIME_RENDER_OFFLOAD",
+        "WGPU_ADAPTER_NAME",
+    ];
+    if OVERRIDE_VARS.iter().any(|k| std::env::var_os(k).is_some()) {
+        return;
+    }
+
+    let Ok(drm_entries) = fs::read_dir("/sys/class/drm") else {
+        return;
+    };
+
+    let mut cards: Vec<(String, String, bool, bool)> = Vec::new();
+    for entry in drm_entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let card_path = entry.path();
+        let Ok(vendor_raw) = fs::read_to_string(card_path.join("device/vendor")) else {
+            continue;
+        };
+        let vendor = vendor_raw.trim().to_ascii_lowercase();
+        let is_boot_vga = fs::read_to_string(card_path.join("device/boot_vga"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        let prefix = format!("{name}-");
+        let has_connected = fs::read_dir("/sys/class/drm")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let conn_name = e.file_name().to_string_lossy().into_owned();
+                conn_name.starts_with(&prefix)
+                    && fs::read_to_string(e.path().join("status"))
+                        .map(|s| s.trim() == "connected")
+                        .unwrap_or(false)
+            });
+        cards.push((name, vendor, is_boot_vga, has_connected));
+    }
+
+    if cards.is_empty() {
+        return;
+    }
+
+    let mut selected_vendors: Vec<String> = cards
+        .iter()
+        .filter(|(_, _, _, connected)| *connected)
+        .map(|(_, v, _, _)| v.clone())
+        .collect();
+    if selected_vendors.is_empty()
+        && let Some((_, v, _, _)) = cards.iter().find(|(_, _, boot, _)| *boot)
+    {
+        selected_vendors.push(v.clone());
+    }
+    selected_vendors.sort();
+    selected_vendors.dedup();
+
+    let icd_dirs = [Path::new("/usr/share/vulkan/icd.d"), Path::new("/etc/vulkan/icd.d")];
+    let mut manifest_names: Vec<String> = Vec::new();
+    for dir in icd_dirs {
+        if let Ok(read) = fs::read_dir(dir) {
+            for ent in read.flatten() {
+                let fname = ent.file_name().to_string_lossy().into_owned();
+                if fname.ends_with(".json") {
+                    manifest_names.push(fname);
+                }
+            }
+        }
+    }
+
+    let mut globs: Vec<&'static str> = Vec::new();
+    for vendor in &selected_vendors {
+        let candidates: &[(&str, &str)] = match vendor.as_str() {
+            "0x8086" => &[("intel_icd", "intel_icd*"), ("intel_hasvk_icd", "intel_hasvk_icd*")],
+            "0x1002" => &[("radeon_icd", "radeon_icd*"), ("amd_icd", "amd_icd*")],
+            "0x10de" => &[("nvidia_icd", "nvidia_icd*"), ("nouveau_icd", "nouveau_icd*")],
+            _ => &[],
+        };
+        for &(prefix, glob) in candidates {
+            if manifest_names.iter().any(|m| m.starts_with(prefix)) {
+                globs.push(glob);
+            }
+        }
+    }
+
+    if !globs.is_empty() {
+        let select = globs.join(",");
+        // SAFETY: called once on the main thread before spawning any threads.
+        unsafe {
+            std::env::set_var("VK_LOADER_DRIVERS_SELECT", &select);
+        }
+    }
+}
+
 fn main() {
     let startup_t0 = Instant::now();
     let args = match CliArgs::parse() {
@@ -171,6 +279,9 @@ fn main() {
     if let Some(ref d) = args.bench_scrub {
         std::process::exit(run_bench_scrub(d));
     }
+
+    #[cfg(target_os = "linux")]
+    configure_vulkan_icd_fast_path();
 
     let cli_theme_locked = args.theme.is_some();
     let initial_theme = args
