@@ -20,7 +20,7 @@
 - **Pure-Rust SIMD codecs & ICC color management:**
   - JPEG (`zune-jpeg`), PNG/APNG (`zune-png` + `png`), WebP (`image-webp`), GIF (`gif`), BMP/ICO/TIFF/QOI/TGA (`image`).
   - Vector SVG/SVGZ (`resvg 0.51`) with crisp zoom-bucket re-rasterization and straight-alpha conversion.
-  - JPEG XL (`jxl-oxide`), AVIF (`avif-parse` + `rav1d` zero-`nasm` + `yuv`, optional `avif-asm`), Camera RAW (`rawler`: fast embedded JPEG preview + auto/on-demand full demosaic).
+  - JPEG XL (`jxl-oxide`), AVIF (`avif-parse` + `rav1d` zero-`nasm` + `yuv`, optional `avif-asm`), HEIC/HEIF (lazy runtime `dlopen("libheif.so.1")` with ICC & alpha, zero startup cost), Camera RAW (`rawler`: fast embedded JPEG preview + auto/on-demand full demosaic).
   - Switchable ICC CMS backends: `cms-moxcms` (default), `cms-qcms`, `cms-lcms2`.
 - **Two-tier GPU atlas-aware rendering (128 MiB budget):**
   - Tier-1 viewport-scaled BGRA8 frames via `fast_image_resize` (`Lanczos3` / `CatmullRom`).
@@ -34,7 +34,8 @@
   - Pixel Color Picker (`P`): floating `11×11` loupe with `#RRGGBB`, `rgb(...)`, and `hsl(...)`.
   - Non-destructive Quick Crop & Copy Export (`Ctrl+E`) with aspect presets and PNG/JPEG/WebP quality control.
 - **Native Ubuntu / GNOME integration:**
-  - Live `org.freedesktop.portal.Settings` sync (`color-scheme` & `accent-color`) via `zbus 6` (zero `tokio`).
+  - Live `org.freedesktop.portal.Settings` sync (`color-scheme` & `accent-color`) and native printing via `org.freedesktop.portal.Print` (`Ctrl+P`, pure-Rust PDF 1.4 generator) over `zbus 6` (zero `tokio`).
+  - Native Wayland touchpad gestures: two-finger pinch-to-zoom, smooth 2D panning when zoomed in, horizontal swipe prev/next in fit mode, and `Ctrl`+scroll zoom.
   - XDG Trash 1.0 + instant Undo (`Ctrl+Z` / toast button).
   - Mutter-safe adaptive Wayland/X11 clipboard bridge (`image/png`, `text/uri-list` / `x-special/gnome-copied-files`, text) and `org.freedesktop.FileManager1.ShowItems`.
   - External drag-and-drop (`ExternalPaths`).
@@ -48,9 +49,9 @@
 | :--- | :--- |
 | `Left` / `Right` | Previous / Next image (updates image B in Compare Mode) |
 | `Home` / `End` | First / Last image |
-| `Scroll` / `+` / `-` | Cursor-centered zoom (5%–3200%) |
+| `Scroll` / `Pinch` / `+` / `-` | Cursor-centered zoom (5%–3200%); `Ctrl`+scroll zooms smoothly on touchpads |
 | `0` / `1` / `Double-click` | Fit to window / 100% (1:1 native pixels) / Toggle |
-| `Drag` | Pan when zoomed in |
+| `Drag` / `2-finger scroll` | Pan when zoomed in; horizontal 2-finger swipe navigates prev/next in fit mode |
 | `R` / `Shift+R` | Rotate 90° CW / CCW (non-destructive) |
 | `H` / `V` | Flip horizontally / vertically |
 | `B` | Toggle virtualized filmstrip |
@@ -65,6 +66,7 @@
 | `F` / `F11` | Toggle fullscreen |
 | `Delete` / `Ctrl+Z` | Move to XDG Trash / Undo restore |
 | `Ctrl+C` | Copy hex (in Picker) or full transformed PNG to clipboard |
+| `Ctrl+P` | Print image via native GNOME Print dialog (Print Portal) |
 | `Ctrl+Shift+C` | Copy file URI to clipboard |
 | `Ctrl+Shift+R` | Reveal in file manager |
 | `Esc` / `Ctrl+W` | Exit active mode / fullscreen / close window |
