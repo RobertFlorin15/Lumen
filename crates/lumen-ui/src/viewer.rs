@@ -79,6 +79,8 @@ pub struct LumenViewer {
     focus_handle: FocusHandle,
     cmd_tx: Sender<UiCommand>,
     theme_kind: ThemeKind,
+    cli_theme_locked: bool,
+    portal_accent: Option<(f32, f32, f32)>,
     entries: Vec<FolderEntry>,
     active_index: Option<usize>,
     active_key: Option<ImageKey>,
@@ -136,6 +138,8 @@ impl LumenViewer {
             focus_handle: cx.focus_handle(),
             cmd_tx,
             theme_kind: initial_theme,
+            cli_theme_locked: false,
+            portal_accent: None,
             entries: Vec::new(),
             active_index: None,
             active_key: None,
@@ -185,6 +189,10 @@ impl LumenViewer {
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+    }
+
+    pub fn set_cli_theme_locked(&mut self, locked: bool) {
+        self.cli_theme_locked = locked;
     }
 
     pub fn handle_backend_event(
@@ -525,6 +533,15 @@ impl LumenViewer {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
                 self.show_toast(format!("Restored \"{name}\""), None, false, window, cx);
+            }
+            BackendEvent::PortalAppearanceChanged(appearance) => {
+                self.portal_accent = appearance.accent_rgb;
+                if !self.cli_theme_locked {
+                    self.theme_kind = self
+                        .theme_kind
+                        .matching_portal_scheme(appearance.color_scheme);
+                }
+                cx.notify();
             }
             BackendEvent::ToastInfo(msg) => {
                 self.show_toast(msg, None, false, window, cx);
@@ -2666,7 +2683,7 @@ impl Focusable for LumenViewer {
 
 impl Render for LumenViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme_kind.palette();
+        let theme = self.theme_kind.palette().with_accent(self.portal_accent);
         let decorations = window.window_decorations();
         let is_maximized_or_fs = window.is_maximized() || window.is_fullscreen();
         let use_csd_frame = matches!(decorations, Decorations::Client { .. }) && !is_maximized_or_fs;

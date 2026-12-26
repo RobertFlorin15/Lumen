@@ -1,4 +1,5 @@
 use gpui::{Rgba, rgba};
+use lumen_core::PortalColorScheme;
 
 /// The four original Lumen UI themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -57,6 +58,23 @@ impl ThemeKind {
 
     pub fn is_dark(self) -> bool {
         matches!(self, Self::CarbonDark | Self::SlateDark)
+    }
+
+    /// Maps the current theme variant to match a Freedesktop portal color-scheme preference.
+    pub fn matching_portal_scheme(self, scheme: PortalColorScheme) -> Self {
+        match scheme {
+            PortalColorScheme::NoPreference => self,
+            PortalColorScheme::PreferDark => match self {
+                Self::PureLight => Self::CarbonDark,
+                Self::PaperLight => Self::SlateDark,
+                other => other,
+            },
+            PortalColorScheme::PreferLight => match self {
+                Self::CarbonDark => Self::PureLight,
+                Self::SlateDark => Self::PaperLight,
+                other => other,
+            },
+        }
     }
 
     pub fn palette(self) -> LumenTheme {
@@ -143,6 +161,30 @@ pub struct LumenTheme {
     pub checker_b: Rgba,
 }
 
+impl LumenTheme {
+    /// Applies a live desktop portal accent color (RGB `0.0..=1.0`) and chooses a
+    /// WCAG-contrasting foreground text color.
+    pub fn with_accent(mut self, accent_rgb: Option<(f32, f32, f32)>) -> Self {
+        if let Some((r, g, b)) = accent_rgb {
+            let r = r.clamp(0.0, 1.0);
+            let g = g.clamp(0.0, 1.0);
+            let b = b.clamp(0.0, 1.0);
+            let r8 = (r * 255.0).round() as u32;
+            let g8 = (g * 255.0).round() as u32;
+            let b8 = (b * 255.0).round() as u32;
+            self.accent = rgba((r8 << 24) | (g8 << 16) | (b8 << 8) | 0xFF);
+            // Relative perceptual luminance approximation.
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            self.accent_text = if luma > 0.55 {
+                rgba(0x0D1117FF)
+            } else {
+                rgba(0xFFFFFFFF)
+            };
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +202,25 @@ mod tests {
             assert_eq!(kind, expected);
             assert_eq!(ThemeKind::from_slug(kind.slug()), Some(kind));
         }
+    }
+
+    #[test]
+    fn portal_scheme_and_accent_override() {
+        assert_eq!(
+            ThemeKind::PureLight.matching_portal_scheme(PortalColorScheme::PreferDark),
+            ThemeKind::CarbonDark
+        );
+        assert_eq!(
+            ThemeKind::CarbonDark.matching_portal_scheme(PortalColorScheme::PreferLight),
+            ThemeKind::PureLight
+        );
+        let light_accent = ThemeKind::CarbonDark
+            .palette()
+            .with_accent(Some((0.95, 0.95, 0.2)));
+        assert_eq!(light_accent.accent_text, rgba(0x0D1117FF));
+        let dark_accent = ThemeKind::PureLight
+            .palette()
+            .with_accent(Some((0.1, 0.2, 0.6)));
+        assert_eq!(dark_accent.accent_text, rgba(0xFFFFFFFF));
     }
 }

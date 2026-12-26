@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use lumen_core::{
     ColorSpaceInfo, CropRect, DecodedFrame, ExifMetadata, ExportFormat, FolderEntry,
-    HistogramData, ImageFormat, ImageKey, PixelSamplePatch, ThumbnailSize, TileCoord,
-    TransformState, TrashReceipt,
+    HistogramData, ImageFormat, ImageKey, PixelSamplePatch, PortalAppearance, ThumbnailSize,
+    TileCoord, TransformState, TrashReceipt,
 };
 
 use crate::theme::ThemeKind;
@@ -170,6 +170,7 @@ pub enum BackendEvent {
     Restored {
         path: PathBuf,
     },
+    PortalAppearanceChanged(PortalAppearance),
     ToastInfo(String),
     ToastError(String),
 }
