@@ -8,6 +8,8 @@ pub struct CliArgs {
     pub target: Option<PathBuf>,
     pub theme: Option<ThemeKind>,
     pub bench_exit_after_first_frame: bool,
+    pub bench_decode: Option<PathBuf>,
+    pub bench_scrub: Option<PathBuf>,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -42,6 +44,14 @@ impl CliArgs {
                 Long("bench-exit-after-first-frame") => {
                     args.bench_exit_after_first_frame = true;
                 }
+                Long("bench-decode") => {
+                    let val = parser.value().map_err(|e| e.to_string())?;
+                    args.bench_decode = Some(PathBuf::from(val));
+                }
+                Long("bench-scrub") => {
+                    let val = parser.value().map_err(|e| e.to_string())?;
+                    args.bench_scrub = Some(PathBuf::from(val));
+                }
                 Value(val) => {
                     if args.target.is_none() {
                         args.target = Some(PathBuf::from(val));
@@ -69,6 +79,8 @@ ARGS:
 OPTIONS:
     --theme <THEME>                 carbon-dark | slate-dark | pure-light | paper-light
     --bench-exit-after-first-frame  Print startup latency (ms) after first frame and exit
+    --bench-decode <PATH>           Headless decode + Tier-1 viewport benchmark (5 runs)
+    --bench-scrub <DIR>             Headless arrow-key scrub + cache hit benchmark
     -h, --help                      Print help information
     -V, --version                   Print version information
 "

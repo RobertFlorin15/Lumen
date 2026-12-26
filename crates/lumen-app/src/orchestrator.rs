@@ -906,6 +906,14 @@ fn run_coordinator(
     let mut active_viewport = initial_viewport_px;
     let mut _watch_handle: Option<WatchHandle> = None;
 
+    // Deferred off the cold-startup critical path: subscribe to live GNOME portal appearance.
+    let portal_tx = event_tx.clone();
+    let _portal_handle = interop
+        .subscribe_portal_appearance(Box::new(move |appearance| {
+            let _ = portal_tx.send(BackendEvent::PortalAppearanceChanged(appearance));
+        }))
+        .ok();
+
     let bind_directory = |dir: &Path,
                           focus_file: Option<&Path>,
                           nav_gen: u64,
