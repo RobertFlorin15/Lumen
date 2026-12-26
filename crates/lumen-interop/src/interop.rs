@@ -3,11 +3,12 @@ use std::process::{Command, Stdio};
 
 use lumen_core::{
     ClipboardPayload, DecodedFrame, DesktopInterop, ImageKey, LumenError, PortalAppearance,
-    ThumbnailSize, TrashReceipt, WatchHandle,
+    PrintOutcome, ThumbnailSize, TrashReceipt, WatchHandle,
 };
 
 use crate::clipboard::LinuxClipboard;
 use crate::portal;
+use crate::print;
 use crate::thumbnails::FreedesktopThumbnailCache;
 use crate::trash::XdgTrash;
 
@@ -102,5 +103,15 @@ impl DesktopInterop for LinuxDesktopInterop {
             .spawn()
             .map_err(|e| LumenError::Interop(format!("failed to open file manager: {e}")))?;
         Ok(())
+    }
+
+    fn print_image_jpeg(
+        &self,
+        title: &str,
+        jpeg_bytes: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<PrintOutcome, LumenError> {
+        print::print_image_via_portal(title, jpeg_bytes, width, height)
     }
 }

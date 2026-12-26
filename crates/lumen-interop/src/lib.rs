@@ -2,6 +2,7 @@ pub mod clipboard;
 pub mod folder;
 pub mod interop;
 pub mod portal;
+pub mod print;
 pub mod state;
 pub mod thumbnails;
 pub mod trash;
