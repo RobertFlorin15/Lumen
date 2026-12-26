@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use lumen_core::{
     AnnotationItem, ColorSpaceInfo, CropRect, DecodedFrame, ExifMetadata, ExportFormat,
     ExternalAppEntry, FolderEntry, HistogramData, ImageFormat, ImageKey, LumenConfig,
-    PhotoTriage, PixelSamplePatch, PortalAppearance, SaveOutcome, SortOrder, ThumbnailSize,
-    TileCoord, TransformState, TrashReceipt,
+    PhotoTriage, PixelSamplePatch, PortalAppearance, QrPayload, SaveOutcome, SimilarityMatch,
+    SortOrder, ThumbnailSize, TileCoord, TransformState, TrashReceipt,
 };
 
 use crate::theme::ThemeKind;
@@ -141,6 +141,19 @@ pub enum UiCommand {
         receipt: TrashReceipt,
     },
     FirstFramePresented,
+    RunOcr {
+        key: ImageKey,
+        transform: TransformState,
+    },
+    DetectQr {
+        key: ImageKey,
+        nav_gen: u64,
+        transform: TransformState,
+    },
+    FindSimilar {
+        key: ImageKey,
+        nav_gen: u64,
+    },
     ThemeChanged(ThemeKind),
 }
 
@@ -239,6 +252,24 @@ pub enum BackendEvent {
         apps: Vec<ExternalAppEntry>,
     },
     SortOrderApplied(SortOrder),
+    QrDetected {
+        key: ImageKey,
+        nav_gen: u64,
+        payloads: Vec<QrPayload>,
+    },
+    OcrCompleted {
+        key: ImageKey,
+        text: String,
+    },
+    SimilarFound {
+        key: ImageKey,
+        nav_gen: u64,
+        matches: Vec<SimilarityMatch>,
+    },
+    ExternalOpenRequested {
+        paths: Vec<PathBuf>,
+        start_compare: bool,
+    },
     ToastInfo(String),
     ToastError(String),
 }

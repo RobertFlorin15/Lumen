@@ -60,6 +60,9 @@ pub enum PaletteCommand {
     RevealInFileManager,
     MoveToTrash,
     UndoTrash,
+    RunOcr,
+    FindSimilar,
+    ToggleSingleInstance,
     ShowShortcuts,
 }
 
@@ -313,6 +316,24 @@ pub const PALETTE_COMMANDS: &[PaletteCommandDef] = &[
         shortcut: "Ctrl+Z",
     },
     PaletteCommandDef {
+        id: PaletteCommand::RunOcr,
+        label: "Copy Text (Local OCR)",
+        category: "Smart",
+        shortcut: "Ctrl+T",
+    },
+    PaletteCommandDef {
+        id: PaletteCommand::FindSimilar,
+        label: "Find Similar Burst Shots",
+        category: "Smart",
+        shortcut: "Ctrl+Shift+D",
+    },
+    PaletteCommandDef {
+        id: PaletteCommand::ToggleSingleInstance,
+        label: "Toggle Single-Instance Reuse",
+        category: "Desktop",
+        shortcut: "",
+    },
+    PaletteCommandDef {
         id: PaletteCommand::ShowShortcuts,
         label: "Keyboard Shortcuts",
         category: "Help",
@@ -363,6 +384,8 @@ pub const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("Print Image", "Ctrl+P"),
             ("Set as Wallpaper", "Ctrl+Shift+W"),
             ("Copy Image / URI", "Ctrl+C / Ctrl+Shift+C"),
+            ("Copy Text (OCR)", "Ctrl+T"),
+            ("Find Similar Shots", "Ctrl+Shift+D"),
             ("Reveal in Files", "Ctrl+Shift+R"),
             ("Trash / Undo", "Delete / Ctrl+Z"),
         ],

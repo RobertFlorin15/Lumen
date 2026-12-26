@@ -14,9 +14,9 @@ use gpui::{
 use lumen_core::{
     AnnotationColor, AnnotationItem, AnnotationTool, ColorSpaceInfo, CompareLayout, CropAspect,
     CullFlag, ExifMetadata, ExportFormat, FolderEntry, GridFilter, HistogramData, ImageFormat,
-    ImageKey, LumenConfig, PIXEL_GRID_MIN_ZOOM, PhotoTriage, PixelSamplePatch, SaveOutcome,
-    SortOrder, TIER2_TILE_SIZE, ThumbnailSize, TileCoord, TransformState, TrashReceipt,
-    ViewportCamera,
+    ImageKey, LumenConfig, PIXEL_GRID_MIN_ZOOM, PhotoTriage, PixelSamplePatch, QrPayload,
+    SaveOutcome, SortOrder, TIER2_TILE_SIZE, ThumbnailSize, TileCoord, TransformState,
+    TrashReceipt, ViewportCamera,
 };
 
 use crate::annotate::AnnotateState;
@@ -150,6 +150,8 @@ pub struct LumenViewer {
     grid_filter: GridFilter,
     inspector_show_all_tags: bool,
     anim_speed: f32,
+    detected_qr: Option<(ImageKey, Vec<QrPayload>)>,
+    qr_dismissed_key: Option<ImageKey>,
 }
 
 impl LumenViewer {
@@ -230,6 +232,8 @@ impl LumenViewer {
             grid_filter: GridFilter::All,
             inspector_show_all_tags: false,
             anim_speed: 1.0,
+            detected_qr: None,
+            qr_dismissed_key: None,
         }
     }
 
@@ -384,6 +388,10 @@ impl LumenViewer {
 
                 if self.inspector_visible {
                     self.ensure_inspector_requested();
+                }
+
+                if self.config.auto_detect_qr && self.first_frame_reported {
+                    self.request_qr_detection(&key, nav_gen, transform);
                 }
 
                 self.sync_tier2_tiles();
@@ -687,6 +695,103 @@ impl LumenViewer {
                     cx,
                 );
             }
+            BackendEvent::QrDetected {
+                key,
+                nav_gen,
+                payloads,
+            } => {
+                if nav_gen != self.nav_gen || self.active_key.as_ref() != Some(&key) {
+                    return;
+                }
+                if payloads.is_empty() || self.qr_dismissed_key.as_ref() == Some(&key) {
+                    self.detected_qr = None;
+                } else {
+                    self.detected_qr = Some((key, payloads));
+                }
+                cx.notify();
+            }
+            BackendEvent::OcrCompleted { key, text } => {
+                if self.active_key.as_ref() != Some(&key) {
+                    return;
+                }
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    self.show_toast("No text detected in image".into(), None, false, window, cx);
+                } else {
+                    let chars = trimmed.chars().count();
+                    self.copy_text_native(
+                        trimmed.to_string(),
+                        &format!("Copied {chars} chars of OCR text"),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            BackendEvent::SimilarFound {
+                key,
+                nav_gen,
+                matches,
+            } => {
+                if nav_gen != self.nav_gen || self.active_key.as_ref() != Some(&key) {
+                    return;
+                }
+                if let Some(best) = matches.first() {
+                    let idx_b = self
+                        .entries
+                        .iter()
+                        .position(|e| e.path == best.path);
+                    let key_b = idx_b
+                        .and_then(|i| self.entries.get(i))
+                        .map(FolderEntry::image_key)
+                        .unwrap_or_else(|| ImageKey::from_path_only(best.path.clone()));
+                    if self.compare.is_none() {
+                        self.toggle_compare_mode(cx);
+                    }
+                    if self.compare.is_some() {
+                        self.load_compare_b_key(key_b, idx_b, cx);
+                    }
+                    self.show_toast(
+                        format!(
+                            "Found {} similar photo(s) (closest distance {})",
+                            matches.len(),
+                            best.distance
+                        ),
+                        None,
+                        false,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.show_toast(
+                        "No similar burst shots found in this folder".into(),
+                        None,
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            BackendEvent::ExternalOpenRequested {
+                paths,
+                start_compare,
+            } => {
+                if paths.is_empty() {
+                    return;
+                }
+                self.grid.visible = false;
+                self.modal = None;
+                if start_compare && paths.len() >= 2 {
+                    self.auto_compare_pending = true;
+                }
+                if paths.len() > 1 {
+                    let _ = self.cmd_tx.send(UiCommand::OpenPaths(paths));
+                } else {
+                    let _ = self.cmd_tx.send(UiCommand::OpenPath(paths[0].clone()));
+                }
+                window.activate_window();
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
             BackendEvent::ToastInfo(msg) => {
                 self.show_toast(msg, None, false, window, cx);
             }
@@ -842,6 +947,8 @@ impl LumenViewer {
         self.picker_last_pixel = None;
         self.picker_patch = None;
         self.inspector_requested_key = None;
+        self.detected_qr = None;
+        self.qr_dismissed_key = None;
         let nav_gen = self.nav_gen;
         self.active_index = Some(target);
         let entry = &self.entries[target];
@@ -1693,6 +1800,18 @@ impl LumenViewer {
             }
             PaletteCommand::MoveToTrash => self.trigger_trash(),
             PaletteCommand::UndoTrash => self.trigger_undo_trash(),
+            PaletteCommand::RunOcr => self.trigger_ocr(window, cx),
+            PaletteCommand::FindSimilar => self.trigger_find_similar(window, cx),
+            PaletteCommand::ToggleSingleInstance => {
+                self.config.single_instance = !self.config.single_instance;
+                let _ = self.cmd_tx.send(UiCommand::ConfigChanged(self.config.clone()));
+                let msg = if self.config.single_instance {
+                    "Single-instance reuse enabled"
+                } else {
+                    "Single-instance reuse disabled"
+                };
+                self.show_toast(msg.into(), None, false, window, cx);
+            }
             PaletteCommand::ShowShortcuts => self.open_shortcuts_help(cx),
         }
         cx.notify();
@@ -1791,6 +1910,41 @@ impl LumenViewer {
             self.toast = None;
             let _ = self.cmd_tx.send(UiCommand::UndoTrash { receipt });
         }
+    }
+
+    fn request_qr_detection(
+        &self,
+        key: &ImageKey,
+        nav_gen: u64,
+        transform: TransformState,
+    ) {
+        let _ = self.cmd_tx.send(UiCommand::DetectQr {
+            key: key.clone(),
+            nav_gen,
+            transform,
+        });
+    }
+
+    fn trigger_ocr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.active_key.clone() else {
+            return;
+        };
+        let _ = self.cmd_tx.send(UiCommand::RunOcr {
+            key,
+            transform: self.camera.transform,
+        });
+        self.show_toast("Running local OCR…".into(), None, false, window, cx);
+    }
+
+    fn trigger_find_similar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.active_key.clone() else {
+            return;
+        };
+        let _ = self.cmd_tx.send(UiCommand::FindSimilar {
+            key,
+            nav_gen: self.nav_gen,
+        });
+        self.show_toast("Scanning folder for similar shots…".into(), None, false, window, cx);
     }
 
     fn cycle_theme(&mut self, cx: &mut Context<Self>) {
@@ -2096,6 +2250,12 @@ impl LumenViewer {
             }
             (true, true, "s") => {
                 self.trigger_save_as();
+            }
+            (true, false, "t") => {
+                self.trigger_ocr(window, cx);
+            }
+            (true, true, "d") => {
+                self.trigger_find_similar(window, cx);
             }
             (true, _, "e") => {
                 self.stop_slideshow();
@@ -4728,6 +4888,141 @@ impl LumenViewer {
             .into_any_element()
     }
 
+    fn render_qr_pill(
+        &self,
+        payloads: &[QrPayload],
+        theme: LumenTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(first) = payloads.first() else {
+            return div().into_any_element();
+        };
+        let content = first.content.clone();
+        let copy_content = content.clone();
+        let open_url = first.is_url.then(|| content.clone());
+        let preview = if content.chars().count() > 42 {
+            let head: String = content.chars().take(42).collect();
+            format!("{head}…")
+        } else {
+            content
+        };
+        let badge = if payloads.len() > 1 {
+            format!("QR ({})", payloads.len())
+        } else {
+            "QR".to_string()
+        };
+        let bottom_px = if self.toast.is_some() {
+            116.0
+        } else if self.filmstrip.visible {
+            FilmstripState::STRIP_HEIGHT + 66.0
+        } else {
+            66.0
+        };
+        let right_reserve = if self.inspector_visible {
+            INSPECTOR_WIDTH_PX
+        } else {
+            0.0
+        };
+
+        div()
+            .id("lumen-qr-pill")
+            .absolute()
+            .bottom(px(bottom_px))
+            .left_0()
+            .right(px(right_reserve))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_solid)
+                    .border_1()
+                    .border_color(theme.border)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(theme.accent)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.accent_text)
+                            .child(badge),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .child(preview),
+                    )
+                    .child(
+                        div()
+                            .id("qr-copy-btn")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(theme.surface_hover)
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_text_native(
+                                    copy_content.clone(),
+                                    "Copied QR content",
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("Copy"),
+                    )
+                    .when_some(open_url, |el, url| {
+                        el.child(
+                            div()
+                                .id("qr-open-btn")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(theme.accent)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.accent_text)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, _cx| {
+                                    let _ = this.cmd_tx.send(UiCommand::OpenExternalUrl(url.clone()));
+                                }))
+                                .child("Open"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("qr-dismiss-btn")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.0))
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.qr_dismissed_key = this.active_key.clone();
+                                this.detected_qr = None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn hud_divider(&self, theme: LumenTheme) -> impl IntoElement {
         div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(theme.border)
     }
@@ -4895,11 +5190,23 @@ impl Render for LumenViewer {
             self.first_frame_reported = true;
             let cb = self.on_first_frame.take();
             let cmd_tx = self.cmd_tx.clone();
+            let deferred_qr = if self.config.auto_detect_qr && cb.is_none() {
+                self.active_key.clone().map(|key| (key, self.nav_gen, self.camera.transform))
+            } else {
+                None
+            };
             window.on_next_frame(move |window, cx| {
                 if let Some(cb) = cb {
                     cb(window, cx);
                 } else {
                     let _ = cmd_tx.send(UiCommand::FirstFramePresented);
+                    if let Some((key, nav_gen, transform)) = deferred_qr {
+                        let _ = cmd_tx.send(UiCommand::DetectQr {
+                            key,
+                            nav_gen,
+                            transform,
+                        });
+                    }
                 }
             });
         }
@@ -5472,6 +5779,13 @@ impl Render for LumenViewer {
                 )
             }))
             .when_some(loupe_el, |el, loupe| el.child(loupe))
+            .when_some(
+                self.detected_qr
+                    .as_ref()
+                    .filter(|(k, _)| self.active_key.as_ref() == Some(k) && self.compare.is_none())
+                    .map(|(_, p)| p.clone()),
+                |el, payloads| el.child(self.render_qr_pill(&payloads, theme, cx)),
+            )
             .when_some(self.toast.clone(), |el, toast| {
                 el.child(self.render_toast(&toast, theme, cx))
             })
