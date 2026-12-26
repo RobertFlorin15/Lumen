@@ -444,6 +444,130 @@ fn clear_rgba_rect(
     }
 }
 
+/// Decodes a multi-page TIFF document into `DecodedFrame` pages with `delay = Duration::ZERO`
+/// (signaling manual page stepping rather than auto-play). Returns `Ok(None)` for single-page TIFFs.
+pub fn decode_multipage_tiff_bgra(
+    bytes: &[u8],
+    cancel: &CancellationToken,
+) -> Result<Option<DecodedAnimation>, LumenError> {
+    let mut decoder = tiff::decoder::Decoder::new(Cursor::new(bytes))
+        .map_err(|e| LumenError::Decode(format!("TIFF init failed: {e}")))?;
+    if !decoder.more_images() {
+        return Ok(None);
+    }
+
+    let mut frames = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut has_alpha = false;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LumenError::Cancelled);
+        }
+        let (pw, ph) = decoder
+            .dimensions()
+            .map_err(|e| LumenError::Decode(format!("TIFF page dims failed: {e}")))?;
+        let colortype = decoder
+            .colortype()
+            .map_err(|e| LumenError::Decode(format!("TIFF color type failed: {e}")))?;
+        let img_res = decoder
+            .read_image()
+            .map_err(|e| LumenError::Decode(format!("TIFF page decode failed: {e}")))?;
+
+        let (bgra, page_alpha) = tiff_result_to_bgra(img_res, colortype, pw, ph)?;
+        if frames.is_empty() {
+            width = pw;
+            height = ph;
+        }
+        if pw != width || ph != height {
+            // Normalize mismatched page dimensions by resizing or stopping cleanly.
+            break;
+        }
+        has_alpha |= page_alpha;
+        total_bytes = total_bytes.saturating_add(bgra.len());
+        if total_bytes > MAX_ANIMATION_BYTES {
+            break;
+        }
+        frames.push(DecodedFrame {
+            width: pw,
+            height: ph,
+            pixels: Arc::new(bgra),
+            format: PixelFormat::Bgra8,
+            delay: Some(Duration::ZERO),
+        });
+
+        if !decoder.more_images() {
+            break;
+        }
+        if decoder.next_image().is_err() {
+            break;
+        }
+    }
+
+    if frames.len() <= 1 {
+        return Ok(None);
+    }
+
+    Ok(Some(DecodedAnimation {
+        width,
+        height,
+        has_alpha,
+        color_space: ColorSpaceInfo::SRgb,
+        frames,
+    }))
+}
+
+fn tiff_result_to_bgra(
+    res: tiff::decoder::DecodingResult,
+    colortype: tiff::ColorType,
+    w: u32,
+    h: u32,
+) -> Result<(Vec<u8>, bool), LumenError> {
+    let expected_px = (w as usize) * (h as usize);
+    let u8_data = match res {
+        tiff::decoder::DecodingResult::U8(v) => v,
+        tiff::decoder::DecodingResult::U16(v) => v.into_iter().map(|s| (s >> 8) as u8).collect(),
+        _ => {
+            return Err(LumenError::Decode(
+                "unsupported TIFF sample format in multi-page document".into(),
+            ));
+        }
+    };
+    match colortype {
+        tiff::ColorType::RGB(_) if u8_data.len() >= expected_px * 3 => {
+            Ok((rgb_to_bgra(&u8_data[..expected_px * 3]), false))
+        }
+        tiff::ColorType::RGBA(_) if u8_data.len() >= expected_px * 4 => {
+            Ok((rgba_vec_to_bgra(u8_data[..expected_px * 4].to_vec()), true))
+        }
+        tiff::ColorType::Gray(_) if u8_data.len() >= expected_px => {
+            let mut out = vec![0u8; expected_px * 4];
+            for (dst, &g) in out.as_chunks_mut::<4>().0.iter_mut().zip(&u8_data[..expected_px]) {
+                *dst = [g, g, g, 255];
+            }
+            Ok((out, false))
+        }
+        tiff::ColorType::GrayA(_) if u8_data.len() >= expected_px * 2 => {
+            let mut out = vec![0u8; expected_px * 4];
+            for (dst, pair) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(u8_data[..expected_px * 2].as_chunks::<2>().0)
+            {
+                *dst = [pair[0], pair[0], pair[0], pair[1]];
+            }
+            Ok((out, true))
+        }
+        other => Err(LumenError::Decode(format!(
+            "unsupported multi-page TIFF color type: {other:?}"
+        ))),
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,5 +627,35 @@ mod tests {
         assert_eq!(&anim.frames[0].pixels[0..4], &[0, 0, 255, 255]);
         // Frame 1 green@50% over red => both R and G around 127..128
         assert!(anim.frames[1].pixels[1] > 110 && anim.frames[1].pixels[2] > 110);
+    }
+
+    #[test]
+    fn multipage_tiff_decodes_pages_with_zero_delay() {
+        let mut buf = Vec::new();
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(Cursor::new(&mut buf)).unwrap();
+            enc.write_image::<tiff::encoder::colortype::RGB8>(
+                2,
+                2,
+                &[255, 0, 0].repeat(4),
+            )
+            .unwrap();
+            enc.write_image::<tiff::encoder::colortype::RGB8>(
+                2,
+                2,
+                &[0, 0, 255].repeat(4),
+            )
+            .unwrap();
+        }
+        let res = decode_multipage_tiff_bgra(
+            &buf,
+            &lumen_core::GenerationTracker::never_cancelled(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.frames.len(), 2);
+        assert_eq!(res.frames[0].delay, Some(Duration::ZERO));
+        assert_eq!(&res.frames[0].pixels[0..4], &[0, 0, 255, 255]); // red in BGRA
+        assert_eq!(&res.frames[1].pixels[0..4], &[255, 0, 0, 255]); // blue in BGRA
     }
 }

@@ -28,7 +28,8 @@ zune-png.workspace = true
 image-webp.workspace = true
 gif.workspace = true
 png.workspace = true
-image = { workspace = true, features = ["bmp", "ico", "tiff", "qoi", "tga", "gif", "png", "jpeg"] }
+image = { workspace = true, features = ["bmp", "ico", "tiff", "qoi", "tga", "gif", "png", "jpeg", "hdr", "exr"] }
+tiff.workspace = true
 fast_image_resize.workspace = true
 kamadak-exif.workspace = true
 moxcms = { workspace = true, optional = true }

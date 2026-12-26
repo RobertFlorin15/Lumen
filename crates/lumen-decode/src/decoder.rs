@@ -9,9 +9,10 @@ use image::codecs::png::PngEncoder;
 use image::{ColorType, ExtendedColorType};
 use image_webp::WebPDecoder;
 use lumen_core::{
-    CancellationToken, ColorSpaceInfo, DecodeRequest, DecodedAsset, DecodedFrame, ExifMetadata,
-    ExifOrientation, ExportFormat, ExportRequest, HistogramData, ImageDecoder, ImageFormat,
-    ImageKey, LumenError, PixelFormat, ProbeInfo, RawDecodeMode, TileSource, TransformState,
+    AnnotationItem, CancellationToken, ColorSpaceInfo, DecodeRequest, DecodedAsset, DecodedFrame,
+    ExifMetadata, ExifOrientation, ExportFormat, ExportRequest, HistogramData, ImageDecoder,
+    ImageFormat, ImageKey, LumenError, PixelFormat, ProbeInfo, RawDecodeMode, TileSource,
+    TransformState,
 };
 use zune_jpeg::errors::DecodeErrors as JpegDecodeErrors;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -20,14 +21,17 @@ use zune_jpeg::{CancelCheck, JpegDecoder, JpegScale};
 use zune_png::PngDecoder;
 
 use crate::animation::{
-    decode_apng_bgra, decode_gif_bgra, decode_webp_animated_bgra, png_is_apng,
+    decode_apng_bgra, decode_gif_bgra, decode_multipage_tiff_bgra, decode_webp_animated_bgra,
+    png_is_apng,
 };
+use crate::annotate::apply_annotations_rgba;
 use crate::bgra::{
     apply_exif_orientation_bgra, luma_to_bgra, lumaa_to_bgra, rgb_to_bgra, rgba_vec_to_bgra,
     swap_rb_in_place,
 };
 use crate::cms::apply_icc_if_needed;
-use crate::exif::{parse_exif, read_orientation};
+use crate::exif::{parse_exif, patch_jpeg_exif_orientation, read_orientation};
+use crate::hdr::{decode_exr_bgra, decode_hdr_bgra};
 use crate::resize::{resize_u8x3, resize_u8x4};
 use crate::tile_source::{
     AnimatedTileSource, LazyJpegTileSource, LazyRasterTileSource, RasterTileSource,
@@ -130,6 +134,14 @@ pub(crate) fn decode_full_raster_oriented(
                 &lumen_core::GenerationTracker::never_cancelled(),
             )?;
             // libheif already applies ISOBMFF irot/imir orientation transforms.
+            return Ok((w, h, b, a));
+        }
+        ImageFormat::Hdr => {
+            let (w, h, b, a, _) = crate::hdr::decode_hdr_bgra(bytes)?;
+            return Ok((w, h, b, a));
+        }
+        ImageFormat::Exr => {
+            let (w, h, b, a, _) = crate::hdr::decode_exr_bgra(bytes)?;
             return Ok((w, h, b, a));
         }
         _ => LumenDecoder::decode_fallback_bgra(bytes)?,
@@ -472,6 +484,12 @@ impl LumenDecoder {
         if bytes.len() >= 4 && (&bytes[0..4] == b"II*\0" || &bytes[0..4] == b"MM\0*") {
             return ImageFormat::Tiff;
         }
+        if bytes.len() >= 4 && bytes[0..4] == [0x76, 0x2F, 0x31, 0x01] {
+            return ImageFormat::Exr;
+        }
+        if bytes.len() >= 6 && (bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE")) {
+            return ImageFormat::Hdr;
+        }
         if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
             return ImageFormat::Bmp;
         }
@@ -630,11 +648,12 @@ impl LumenDecoder {
             .render_viewport_frame(tw, th, TransformState::default(), false)
     }
 
-    /// Encodes the full transformed source image as PNG bytes in memory for clipboard copy.
+    /// Encodes the full transformed source image (with optional markup annotations) as PNG bytes.
     pub fn encode_png_bytes(
         &self,
         source: &dyn TileSource,
         transform: TransformState,
+        annotations: &[AnnotationItem],
     ) -> Result<Vec<u8>, LumenError> {
         let (nw, nh) = source.native_size();
         let (ew, eh) = transform.effective_size(nw, nh);
@@ -642,11 +661,90 @@ impl LumenDecoder {
         let (fw, fh) = (full.width, full.height);
         let mut rgba = Arc::unwrap_or_clone(full.pixels);
         swap_rb_in_place(&mut rgba);
+        apply_annotations_rgba(&mut rgba, fw, fh, annotations);
         let mut out = Vec::new();
         PngEncoder::new(&mut out)
             .write_image(&rgba, fw, fh, ExtendedColorType::Rgba8)
             .map_err(|e| LumenError::Export(format!("PNG encode failed: {e}")))?;
         Ok(out)
+    }
+
+    /// Exports a single animation frame (or TIFF page) as a sibling PNG file.
+    pub fn export_animation_frame(
+        &self,
+        source: &dyn TileSource,
+        frame_index: usize,
+        transform: TransformState,
+        orig_path: &Path,
+    ) -> Result<PathBuf, LumenError> {
+        let frames = source.animation_frames();
+        let frame_bgra = if let Some(list) = frames
+            && !list.is_empty()
+        {
+            let f = &list[frame_index.min(list.len() - 1)];
+            let (nw, nh) = (f.width, f.height);
+            let temp = RasterTileSource::new(nw, nh, (*f.pixels).clone());
+            let (ew, eh) = transform.effective_size(nw, nh);
+            temp.render_viewport_frame(ew, eh, transform, true)?
+        } else {
+            let (nw, nh) = source.native_size();
+            let (ew, eh) = transform.effective_size(nw, nh);
+            source.render_viewport_frame(ew, eh, transform, true)?
+        };
+        let (w, h) = (frame_bgra.width, frame_bgra.height);
+        let mut rgba = Arc::unwrap_or_clone(frame_bgra.pixels);
+        swap_rb_in_place(&mut rgba);
+
+        let parent = orig_path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = orig_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("frame");
+        let mut out_path = parent.join(format!("{stem}_frame{:03}.png", frame_index + 1));
+        let mut n = 2usize;
+        while out_path.exists() && n < 10_000 {
+            out_path = parent.join(format!("{stem}_frame{:03}_{n}.png", frame_index + 1));
+            n += 1;
+        }
+        let mut file = fs::File::create(&out_path).map_err(|e| LumenError::io(&out_path, e))?;
+        PngEncoder::new(&mut file)
+            .write_image(&rgba, w, h, ExtendedColorType::Rgba8)
+            .map_err(|e| LumenError::Export(format!("frame PNG export failed: {e}")))?;
+        Ok(out_path)
+    }
+
+    /// Losslessly rotates/flips a JPEG on disk by composing its EXIF Orientation tag (`0x0112`)
+    /// and writing atomically via a temporary sibling file.
+    pub fn save_lossless_jpeg_orientation(
+        path: &Path,
+        transform: TransformState,
+    ) -> Result<ExifOrientation, LumenError> {
+        let bytes = fs::read(path).map_err(|e| LumenError::io(path, e))?;
+        let orig = read_orientation(&bytes);
+        let composed = orig.compose(transform);
+        let patched = patch_jpeg_exif_orientation(&bytes, composed)?;
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_name = format!(
+            ".{}.lumen_tmp_{}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("image.jpg"),
+            std::process::id()
+        );
+        let tmp_path = parent.join(tmp_name);
+        if let Ok(meta) = fs::metadata(path) {
+            fs::write(&tmp_path, &patched).map_err(|e| LumenError::io(&tmp_path, e))?;
+            let _ = fs::set_permissions(&tmp_path, meta.permissions());
+        } else {
+            fs::write(&tmp_path, &patched).map_err(|e| LumenError::io(&tmp_path, e))?;
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(LumenError::io(path, e));
+        }
+        Ok(composed)
     }
 
     /// Renders and encodes the transformed image as a high-quality RGB JPEG (alpha composited
@@ -1077,6 +1175,61 @@ impl ImageDecoder for LumenDecoder {
             });
         }
 
+        // Multi-page TIFF path (manual page stepping via delay=ZERO).
+        if format == ImageFormat::Tiff
+            && let Some(anim) = decode_multipage_tiff_bgra(&bytes, cancel)?
+        {
+            let source: Arc<dyn TileSource> = Arc::new(AnimatedTileSource::with_alpha(
+                anim.width,
+                anim.height,
+                anim.frames,
+                anim.has_alpha,
+            ));
+            let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
+            return Ok(DecodedAsset {
+                key: req.key.clone(),
+                info: ProbeInfo {
+                    format,
+                    native_width: anim.width,
+                    native_height: anim.height,
+                    orientation: ExifOrientation::Normal,
+                    has_alpha: anim.has_alpha,
+                    is_animated: true,
+                    color_space: anim.color_space,
+                    is_raw_preview_available: false,
+                },
+                source,
+                initial_frame,
+            });
+        }
+
+        // Radiance HDR & OpenEXR paths (ACES filmic tone-mapped to sRGB BGRA8).
+        if format == ImageFormat::Hdr || format == ImageFormat::Exr {
+            let (w, h, bgra, has_alpha, color_space) = if format == ImageFormat::Hdr {
+                decode_hdr_bgra(&bytes)?
+            } else {
+                decode_exr_bgra(&bytes)?
+            };
+            let source: Arc<dyn TileSource> =
+                Arc::new(RasterTileSource::with_alpha(w, h, bgra, has_alpha));
+            let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
+            return Ok(DecodedAsset {
+                key: req.key.clone(),
+                info: ProbeInfo {
+                    format,
+                    native_width: w,
+                    native_height: h,
+                    orientation: ExifOrientation::Normal,
+                    has_alpha,
+                    is_animated: false,
+                    color_space,
+                    is_raw_preview_available: false,
+                },
+                source,
+                initial_frame,
+            });
+        }
+
         // Animated WebP path.
         if format == ImageFormat::WebP && webp_is_animated(&bytes) {
             let mut anim = decode_webp_animated_bgra(&bytes, req.apply_icc_to_srgb, cancel)?;
@@ -1497,12 +1650,13 @@ impl ImageDecoder for LumenDecoder {
         // Use post-transform effective dimensions so rotated rectangular images are never downscaled!
         let (ew, eh) = req.transform.effective_size(nw, nh);
         let full = source.render_viewport_frame(ew, eh, req.transform, true)?;
-        let (tw, th, rgba_buf) = {
+        let (tw, th, mut rgba_buf) = {
             let (fw, fh) = (full.width, full.height);
             let mut v = Arc::unwrap_or_clone(full.pixels);
             swap_rb_in_place(&mut v);
             (fw, fh, v)
         };
+        apply_annotations_rgba(&mut rgba_buf, tw, th, &req.annotations);
 
         let (out_w, out_h, final_rgba) = if let Some(crop) = req.crop {
             if crop.width == 0
@@ -1728,6 +1882,8 @@ mod tests {
                     height: 30,
                 }),
                 transform,
+                annotations: Vec::new(),
+                strip_metadata: true,
             },
         )
         .unwrap();
@@ -1741,7 +1897,7 @@ mod tests {
         let next_path = LumenDecoder::non_destructive_export_path(&orig, ExportFormat::Png, true);
         assert_ne!(next_path, out_path);
 
-        let png_bytes = dec.encode_png_bytes(&src, transform).unwrap();
+        let png_bytes = dec.encode_png_bytes(&src, transform, &[]).unwrap();
         assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         let _ = fs::remove_file(&out_path);

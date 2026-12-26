@@ -1,4 +1,5 @@
 pub mod animation;
+pub mod annotate;
 #[cfg(feature = "avif")]
 pub mod avif;
 #[cfg(feature = "heif")]
@@ -7,6 +8,7 @@ pub mod bgra;
 pub mod cms;
 pub mod decoder;
 pub mod exif;
+pub mod hdr;
 #[cfg(feature = "jxl")]
 pub mod jxl;
 #[cfg(feature = "raw")]
