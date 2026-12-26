@@ -19,7 +19,7 @@ cms-moxcms = ["lumen-decode/cms-moxcms"]
 cms-qcms = ["lumen-decode/cms-qcms"]
 cms-lcms2 = ["lumen-decode/cms-lcms2"]
 
-formats-full = ["lumen-decode/svg", "lumen-decode/jxl", "lumen-decode/avif", "lumen-decode/raw"]
+formats-full = ["lumen-decode/svg", "lumen-decode/jxl", "lumen-decode/avif", "lumen-decode/heif", "lumen-decode/raw"]
 
 [dependencies]
 lumen-core.workspace = true

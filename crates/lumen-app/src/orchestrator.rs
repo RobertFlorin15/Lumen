@@ -9,8 +9,8 @@ use flume::{Receiver, Sender};
 use lumen_core::{
     ClipboardPayload, CropRect, DecodeRequest, DesktopInterop, ExportFormat, ExportRequest,
     FolderEntry, FolderEvent, FolderSource, GenerationTracker, ImageCache, ImageDecoder, ImageKey,
-    LruImageCache, LumenError, PixelSamplePatch, PrefetchPlanner, RawDecodeMode, SortOrder,
-    ThumbnailSize, TileCoord, TransformState, WatchHandle,
+    LruImageCache, LumenError, PixelSamplePatch, PrefetchPlanner, PrintOutcome, RawDecodeMode,
+    SortOrder, ThumbnailSize, TileCoord, TransformState, WatchHandle,
 };
 use lumen_decode::{LumenDecoder, render_scaled_animation_frames};
 use lumen_interop::{LinuxDesktopInterop, LinuxFolderSource, save_theme_slug};
@@ -1306,6 +1306,67 @@ fn run_coordinator(
                     JobPriority::P1Interactive,
                     DecodeTask::CopyImageToClipboard { key, transform },
                 );
+            }
+            CoordMsg::Ui(UiCommand::PrintImage { key, transform }) => {
+                let cache = Arc::clone(&cache);
+                let event_tx = event_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("lumen-print".into())
+                    .spawn(move || {
+                        let decoder = LumenDecoder::new();
+                        let interop = LinuxDesktopInterop::new();
+                        let asset = if let Some(cached) = cache.get(&key) {
+                            cached
+                        } else {
+                            let cancel = GenerationTracker::never_cancelled();
+                            let req = DecodeRequest {
+                                key: key.clone(),
+                                target_viewport_px: None,
+                                raw_mode: RawDecodeMode::FullDemosaic,
+                                apply_icc_to_srgb: true,
+                                apply_exif_orientation: true,
+                            };
+                            match decoder.decode(&req, &cancel) {
+                                Ok(d) => Arc::new(d),
+                                Err(e) => {
+                                    let _ = event_tx.send(BackendEvent::ToastError(format!(
+                                        "Print failed: {e}"
+                                    )));
+                                    return;
+                                }
+                            }
+                        };
+                        let (jpeg_bytes, w, h) =
+                            match decoder.encode_print_jpeg_bytes(asset.source.as_ref(), transform)
+                            {
+                                Ok(res) => res,
+                                Err(e) => {
+                                    let _ = event_tx.send(BackendEvent::ToastError(format!(
+                                        "Print failed: {e}"
+                                    )));
+                                    return;
+                                }
+                            };
+                        cache.refresh_usage(&key);
+                        let filename = key
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "image".into());
+                        let title = format!("Print — {filename}");
+                        match interop.print_image_jpeg(&title, &jpeg_bytes, w, h) {
+                            Ok(PrintOutcome::Sent) => {
+                                let _ = event_tx
+                                    .send(BackendEvent::ToastInfo("Sent to printer".into()));
+                            }
+                            Ok(PrintOutcome::Cancelled) => {}
+                            Err(e) => {
+                                let _ = event_tx.send(BackendEvent::ToastError(format!(
+                                    "Print failed: {e}"
+                                )));
+                            }
+                        }
+                    });
             }
             CoordMsg::Ui(UiCommand::CopyFileToClipboard { path }) => {
                 match interop.copy_to_clipboard(ClipboardPayload::FileUri(path)) {
