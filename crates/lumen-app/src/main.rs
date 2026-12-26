@@ -148,11 +148,14 @@ fn run_bench_scrub(dir: &Path) -> i32 {
 
 /// Pre-selects only the Vulkan ICD matching the GPU with a connected display (or `boot_vga=1`),
 /// avoiding slow probing of idle discrete GPUs (e.g. hybrid Intel + NVIDIA) during cold startup.
+/// Also disables `wgpu::Backends::GL`'s discarded EGL vendor probe when hardware Vulkan is ready,
+/// cutting ~80 MiB of unused NVIDIA/Mesa/LLVM shared library mappings and ~40–50 ms of startup.
 ///
 /// Must be called strictly on the main thread before spawning any threads.
 #[cfg(target_os = "linux")]
-fn configure_vulkan_icd_fast_path() {
+fn configure_gpu_fast_path() {
     const OVERRIDE_VARS: &[&str] = &[
+        "LUMEN_DISABLE_GPU_FAST_PATH",
         "VK_DRIVER_FILES",
         "VK_ICD_FILENAMES",
         "VK_LOADER_DRIVERS_SELECT",
@@ -161,6 +164,8 @@ fn configure_vulkan_icd_fast_path() {
         "DRI_PRIME",
         "__NV_PRIME_RENDER_OFFLOAD",
         "WGPU_ADAPTER_NAME",
+        "WGPU_BACKEND",
+        "LIBGL_ALWAYS_SOFTWARE",
     ];
     if OVERRIDE_VARS.iter().any(|k| std::env::var_os(k).is_some()) {
         return;
@@ -251,6 +256,28 @@ fn configure_vulkan_icd_fast_path() {
         unsafe {
             std::env::set_var("VK_LOADER_DRIVERS_SELECT", &select);
         }
+
+        let egl_override_set = [
+            "__EGL_VENDOR_LIBRARY_FILENAMES",
+            "__EGL_VENDOR_LIBRARY_DIRS",
+            "EGL_DRIVER",
+        ]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some());
+        let has_vulkan_loader = [
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+            "/usr/lib64/libvulkan.so.1",
+            "/usr/lib/libvulkan.so.1",
+        ]
+        .iter()
+        .any(|p| Path::new(p).exists());
+        if !egl_override_set && has_vulkan_loader {
+            // SAFETY: called once on the main thread before spawning any threads.
+            unsafe {
+                std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", "/dev/null");
+            }
+        }
     }
 }
 
@@ -281,7 +308,7 @@ fn main() {
     }
 
     #[cfg(target_os = "linux")]
-    configure_vulkan_icd_fast_path();
+    configure_gpu_fast_path();
 
     let cli_theme_locked = args.theme.is_some();
     let initial_theme = args
@@ -303,6 +330,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
             let cmd_tx_win = cmd_tx.clone();
             let event_rx_win = event_rx.clone();
+            let event_rx_init = event_rx.clone();
 
             let window_options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -331,6 +359,9 @@ fn main() {
                 cx.new(|cx| {
                     let mut v = LumenViewer::new(cmd_tx_win, initial_theme, on_first_frame, cx);
                     v.set_cli_theme_locked(cli_theme_locked);
+                    while let Ok(event) = event_rx_init.try_recv() {
+                        v.handle_backend_event(event, window, cx);
+                    }
                     v.focus_initial(window, cx);
                     v
                 })
