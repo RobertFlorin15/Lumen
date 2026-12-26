@@ -123,8 +123,18 @@ if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
         med_lumen="$(printf '%s\n' "${lumen_times[@]}" | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')"
         echo "| Viewer | Cold Startup Median (ms) | VmRSS (MiB) | PSS (MiB) |"
         echo "| :--- | ---: | ---: | ---: |"
-        echo "| **Lumen** | ${med_lumen} | ${rss:-n/a} | ${pss:-n/a} |"
+        echo "| **Lumen** (cold first frame, 12 MP) | ${med_lumen} | ${rss:-n/a} | ${pss:-n/a} |"
     fi
+    "$LUMEN" "${FIXTURES}/bench_24mp.jpg" >/dev/null 2>&1 &
+    MPID=$!
+    sleep 1.2
+    if [[ -r "/proc/${MPID}/smaps_rollup" ]]; then
+        mrss="$(awk '/^Rss:/{printf "%.1f", $2/1024}' "/proc/${MPID}/smaps_rollup")"
+        mpss="$(awk '/^Pss:/{printf "%.1f", $2/1024}' "/proc/${MPID}/smaps_rollup")"
+        echo "| **Lumen** (24 MP steady-state) | n/a (steady-state) | ${mrss} | ${mpss} |"
+    fi
+    kill "$MPID" >/dev/null 2>&1 || true
+    wait "$MPID" >/dev/null 2>&1 || true
     if [[ -x /usr/bin/loupe ]]; then
         /usr/bin/loupe "${FIXTURES}/bench_24mp.jpg" >/dev/null 2>&1 &
         LPID=$!
