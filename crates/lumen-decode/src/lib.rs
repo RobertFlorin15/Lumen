@@ -1,10 +1,21 @@
+pub mod animation;
+#[cfg(feature = "avif")]
+pub mod avif;
 pub mod bgra;
 pub mod cms;
 pub mod decoder;
 pub mod exif;
+#[cfg(feature = "jxl")]
+pub mod jxl;
+#[cfg(feature = "raw")]
+pub mod raw;
 pub mod resize;
+#[cfg(feature = "svg")]
+pub mod svg;
 pub mod tile_source;
 
-pub use cms::cms_backend_name;
+pub use cms::{classify_icc_profile, cms_backend_name, convert_icc_to_srgb_bgra};
 pub use decoder::LumenDecoder;
-pub use tile_source::RasterTileSource;
+#[cfg(feature = "svg")]
+pub use svg::SvgTileSource;
+pub use tile_source::{AnimatedTileSource, RasterTileSource, render_scaled_animation_frames};

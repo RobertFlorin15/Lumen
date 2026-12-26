@@ -9,23 +9,27 @@ use image::codecs::png::PngEncoder;
 use image::{ColorType, ExtendedColorType};
 use image_webp::WebPDecoder;
 use lumen_core::{
-    CancellationToken, ColorSpaceInfo, DecodeRequest, DecodedAsset, ExifMetadata,
+    CancellationToken, ColorSpaceInfo, DecodeRequest, DecodedAsset, DecodedFrame, ExifMetadata,
     ExifOrientation, ExportFormat, ExportRequest, HistogramData, ImageDecoder, ImageFormat,
-    LumenError, ProbeInfo, TileSource, TransformState,
+    ImageKey, LumenError, PixelFormat, ProbeInfo, RawDecodeMode, TileSource, TransformState,
 };
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_png::PngDecoder;
 
+use crate::animation::{
+    decode_apng_bgra, decode_gif_bgra, decode_webp_animated_bgra, png_is_apng,
+};
 use crate::bgra::{
     apply_exif_orientation_bgra, luma_to_bgra, lumaa_to_bgra, rgb_to_bgra, rgba_vec_to_bgra,
     swap_rb_in_place,
 };
+use crate::cms::apply_icc_if_needed;
 use crate::exif::{parse_exif, read_orientation};
-use crate::tile_source::RasterTileSource;
+use crate::tile_source::{AnimatedTileSource, RasterTileSource};
 
-/// Pure-Rust SIMD image decoder pipeline (JPEG, PNG, WebP + `image` crate fallbacks).
+/// Pure-Rust SIMD image decoder pipeline (JPEG, PNG/APNG, WebP, GIF, SVG, JXL, AVIF, RAW + fallbacks).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LumenDecoder;
 
@@ -48,6 +52,39 @@ impl LumenDecoder {
         if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
             return ImageFormat::Gif;
         }
+        // JPEG XL codestream or container signature.
+        if (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A)
+            || (bytes.len() >= 12
+                && &bytes[0..12] == b"\x00\x00\x00\x0cJXL \r\n\x87\n")
+        {
+            return ImageFormat::Jxl;
+        }
+        // AVIF ISOBMFF ftyp brand check.
+        if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+            let brand = &bytes[8..12];
+            if brand == b"avif" || brand == b"avis" || brand == b"mif1" {
+                return ImageFormat::Avif;
+            }
+        }
+        // SVG / SVGZ sniffing.
+        if bytes.len() >= 2
+            && bytes[0] == 0x1F
+            && bytes[1] == 0x8B
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && ext.eq_ignore_ascii_case("svgz")
+        {
+            return ImageFormat::Svg;
+        }
+        if looks_like_svg(bytes) {
+            return ImageFormat::Svg;
+        }
+        // Check RAW extension before TIFF magic because CR2/NEF/ARW/DNG are TIFF-based containers!
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let by_ext = ImageFormat::from_extension(ext);
+            if by_ext == ImageFormat::Raw {
+                return ImageFormat::Raw;
+            }
+        }
         if bytes.len() >= 4 && (&bytes[0..4] == b"II*\0" || &bytes[0..4] == b"MM\0*") {
             return ImageFormat::Tiff;
         }
@@ -67,76 +104,102 @@ impl LumenDecoder {
             .unwrap_or(ImageFormat::Other)
     }
 
-    fn decode_jpeg_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>, bool), LumenError> {
+    fn decode_jpeg_bgra(
+        bytes: &[u8],
+        apply_icc: bool,
+    ) -> Result<(u32, u32, Vec<u8>, bool, ColorSpaceInfo), LumenError> {
         let options = DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::BGRA);
         let mut decoder = JpegDecoder::new_with_options(Cursor::new(bytes), options);
-        let pixels = decoder
+        let mut pixels = decoder
             .decode()
             .map_err(|e| LumenError::Decode(format!("JPEG decode failed: {e}")))?;
+        let icc = decoder.icc_profile();
         let (w, h) = decoder
             .dimensions()
             .ok_or_else(|| LumenError::Decode("JPEG missing dimensions".into()))?;
         let expected = w * h * 4;
         if pixels.len() != expected {
-            // Fallback for rare grayscale/CMYK JPEGs where zune outputs non-BGRA.
-            return Self::decode_fallback_bgra(bytes);
+            let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+            return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
         }
-        Ok((w as u32, h as u32, pixels, false))
+        let cs = apply_icc_if_needed(icc.as_deref(), &mut pixels, apply_icc);
+        Ok((w as u32, h as u32, pixels, false, cs))
     }
 
-    fn decode_png_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>, bool), LumenError> {
+    fn decode_png_bgra(
+        bytes: &[u8],
+        apply_icc: bool,
+    ) -> Result<(u32, u32, Vec<u8>, bool, ColorSpaceInfo), LumenError> {
         let options = DecoderOptions::new_fast()
             .png_set_add_alpha_channel(true)
             .png_set_strip_to_8bit(true);
         let mut decoder = PngDecoder::new_with_options(Cursor::new(bytes), options);
         if decoder.decode_headers().is_err() {
-            return Self::decode_fallback_bgra(bytes);
+            let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+            return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
         }
+        let icc = decoder.info().and_then(|i| i.icc_profile.clone());
         let Some((w, h)) = decoder.dimensions() else {
-            return Self::decode_fallback_bgra(bytes);
+            let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+            return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
         };
         let Some(colorspace) = decoder.colorspace() else {
-            return Self::decode_fallback_bgra(bytes);
+            let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+            return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
         };
         let Ok(raw) = decoder.decode_raw() else {
-            return Self::decode_fallback_bgra(bytes);
+            let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+            return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
         };
 
-        let bgra = match colorspace {
+        let mut bgra = match colorspace {
             ColorSpace::RGBA => rgba_vec_to_bgra(raw),
             ColorSpace::RGB => rgb_to_bgra(&raw),
             ColorSpace::LumaA => lumaa_to_bgra(&raw),
             ColorSpace::Luma => luma_to_bgra(&raw),
-            _ => return Self::decode_fallback_bgra(bytes),
+            _ => {
+                let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+                return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
+            }
         };
         if bgra.len() != w * h * 4 {
-            return Self::decode_fallback_bgra(bytes);
+            let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+            return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
         }
+        let cs = apply_icc_if_needed(icc.as_deref(), &mut bgra, apply_icc);
         let has_alpha = bgra.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
-        Ok((w as u32, h as u32, bgra, has_alpha))
+        Ok((w as u32, h as u32, bgra, has_alpha, cs))
     }
 
-    fn decode_webp_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>, bool), LumenError> {
+    fn decode_webp_bgra(
+        bytes: &[u8],
+        apply_icc: bool,
+    ) -> Result<(u32, u32, Vec<u8>, bool, ColorSpaceInfo), LumenError> {
         let mut decoder = WebPDecoder::new(Cursor::new(bytes))
             .map_err(|e| LumenError::Decode(format!("WebP init failed: {e}")))?;
         let (w, h) = decoder.dimensions();
         let has_alpha = decoder.has_alpha();
+        let icc = decoder.icc_profile().ok().flatten();
         let Some(buf_size) = decoder.output_buffer_size() else {
-            return Self::decode_fallback_bgra(bytes);
+            let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+            return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
         };
         let mut raw = vec![0u8; buf_size];
         if decoder.read_image(&mut raw).is_err() {
-            return Self::decode_fallback_bgra(bytes);
+            let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+            return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
         }
-        let bgra = if has_alpha {
+        let mut bgra = if has_alpha {
             rgba_vec_to_bgra(raw)
         } else {
             rgb_to_bgra(&raw)
         };
         if bgra.len() != (w as usize) * (h as usize) * 4 {
-            return Self::decode_fallback_bgra(bytes);
+            let (fw, fh, fbgra, fa) = Self::decode_fallback_bgra(bytes)?;
+            return Ok((fw, fh, fbgra, fa, ColorSpaceInfo::SRgb));
         }
-        Ok((w, h, bgra, has_alpha))
+        let cs = apply_icc_if_needed(icc.as_deref(), &mut bgra, apply_icc);
+        Ok((w, h, bgra, has_alpha, cs))
     }
 
     fn decode_fallback_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>, bool), LumenError> {
@@ -148,33 +211,111 @@ impl LumenDecoder {
         let bgra = rgba_vec_to_bgra(rgba.into_raw());
         Ok((w, h, bgra, has_alpha))
     }
+
+    /// Fast thumbnail decoding for the isolated `ThumbPool` (uses embedded preview for RAW
+    /// and direct small rasterization for SVG).
+    pub fn decode_thumbnail(
+        &self,
+        path: &Path,
+        max_edge: u32,
+        cancel: &CancellationToken,
+    ) -> Result<DecodedFrame, LumenError> {
+        let req = DecodeRequest {
+            key: ImageKey::from_path_only(path.to_path_buf()),
+            target_viewport_px: Some((max_edge, max_edge)),
+            raw_mode: RawDecodeMode::FastEmbeddedPreview,
+            apply_icc_to_srgb: true,
+            apply_exif_orientation: true,
+        };
+        let asset = self.decode(&req, cancel)?;
+        if let Some(frame) = asset.initial_frame {
+            return Ok(frame);
+        }
+        let (nw, nh) = asset.source.native_size();
+        let (tw, th) = fit_within_bounds(nw, nh, max_edge, max_edge);
+        asset
+            .source
+            .render_viewport_frame(tw, th, TransformState::default(), false)
+    }
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(1024);
+    let sample = &bytes[..sample_len];
+    let trimmed = sample.trim_ascii_start();
+    let lower = String::from_utf8_lossy(trimmed).to_ascii_lowercase();
+    lower.starts_with("<svg")
+        || (lower.starts_with("<?xml") && lower.contains("<svg"))
+        || (lower.starts_with("<!doctype svg"))
+}
+
+fn webp_is_animated(bytes: &[u8]) -> bool {
+    WebPDecoder::new(Cursor::new(bytes))
+        .map(|d| d.is_animated() && d.num_frames() > 1)
+        .unwrap_or(false)
 }
 
 impl ImageDecoder for LumenDecoder {
     fn supports_extension(&self, ext: &str) -> bool {
-        ImageFormat::is_supported_extension(ext)
+        match ImageFormat::from_extension(ext) {
+            ImageFormat::Svg => cfg!(feature = "svg"),
+            ImageFormat::Jxl => cfg!(feature = "jxl"),
+            ImageFormat::Avif => cfg!(feature = "avif"),
+            ImageFormat::Raw => cfg!(feature = "raw"),
+            ImageFormat::Other => false,
+            _ => true,
+        }
     }
 
     fn probe(&self, path: &Path) -> Result<ProbeInfo, LumenError> {
         let bytes = fs::read(path).map_err(|e| LumenError::io(path, e))?;
         let format = Self::sniff_format(&bytes, path);
-        let orientation = read_orientation(&bytes);
-        let (nw, nh) = image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()
-            .map_err(|e| LumenError::Decode(e.to_string()))?
-            .into_dimensions()
-            .map_err(|e| LumenError::Decode(e.to_string()))?;
-        let (native_width, native_height) = orientation.oriented_dimensions(nw, nh);
-        Ok(ProbeInfo {
-            format,
-            native_width,
-            native_height,
-            orientation,
-            has_alpha: matches!(format, ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif | ImageFormat::Ico),
-            is_animated: false,
-            color_space: ColorSpaceInfo::SRgb,
-            is_raw_preview_available: false,
-        })
+        match format {
+            ImageFormat::Svg => {
+                #[cfg(feature = "svg")]
+                {
+                    let src = crate::svg::SvgTileSource::from_bytes(&bytes)?;
+                    let (w, h) = src.base_size();
+                    Ok(ProbeInfo {
+                        format,
+                        native_width: w,
+                        native_height: h,
+                        orientation: ExifOrientation::Normal,
+                        has_alpha: true,
+                        is_animated: false,
+                        color_space: ColorSpaceInfo::SRgb,
+                        is_raw_preview_available: false,
+                    })
+                }
+                #[cfg(not(feature = "svg"))]
+                {
+                    Err(LumenError::UnsupportedFormat("SVG support not enabled".into()))
+                }
+            }
+            _ => {
+                let orientation = read_orientation(&bytes);
+                let (nw, nh) = image::ImageReader::new(Cursor::new(&bytes))
+                    .with_guessed_format()
+                    .map_err(|e| LumenError::Decode(e.to_string()))?
+                    .into_dimensions()
+                    .map_err(|e| LumenError::Decode(e.to_string()))?;
+                let (native_width, native_height) = orientation.oriented_dimensions(nw, nh);
+                Ok(ProbeInfo {
+                    format,
+                    native_width,
+                    native_height,
+                    orientation,
+                    has_alpha: matches!(
+                        format,
+                        ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif | ImageFormat::Ico
+                    ),
+                    is_animated: (format == ImageFormat::Png && png_is_apng(&bytes))
+                        || (format == ImageFormat::WebP && webp_is_animated(&bytes)),
+                    color_space: ColorSpaceInfo::SRgb,
+                    is_raw_preview_available: false,
+                })
+            }
+        }
     }
 
     fn decode(
@@ -192,17 +333,250 @@ impl ImageDecoder for LumenDecoder {
         }
 
         let format = Self::sniff_format(&bytes, &req.key.path);
+
+        // Vector SVG fast path (retains Arc<usvg::Tree> for infinite zoom).
+        if format == ImageFormat::Svg {
+            #[cfg(feature = "svg")]
+            {
+                let source = Arc::new(crate::svg::SvgTileSource::from_bytes(&bytes)?);
+                let (native_width, native_height) = source.base_size();
+                let initial_frame = if let Some((tw, th)) = req.target_viewport_px {
+                    Some(source.render_viewport_frame(
+                        tw,
+                        th,
+                        TransformState::default(),
+                        true,
+                    )?)
+                } else {
+                    None
+                };
+                return Ok(DecodedAsset {
+                    key: req.key.clone(),
+                    info: ProbeInfo {
+                        format,
+                        native_width,
+                        native_height,
+                        orientation: ExifOrientation::Normal,
+                        has_alpha: true,
+                        is_animated: false,
+                        color_space: ColorSpaceInfo::SRgb,
+                        is_raw_preview_available: false,
+                    },
+                    source,
+                    initial_frame,
+                });
+            }
+            #[cfg(not(feature = "svg"))]
+            {
+                return Err(LumenError::UnsupportedFormat("SVG codec feature disabled".into()));
+            }
+        }
+
+        // Animated GIF path.
+        if format == ImageFormat::Gif {
+            let anim = decode_gif_bgra(&bytes, cancel)?;
+            let is_animated = anim.frames.len() > 1;
+            let source: Arc<dyn TileSource> = if is_animated {
+                Arc::new(AnimatedTileSource::new(anim.width, anim.height, anim.frames))
+            } else {
+                let first = anim.frames[0].pixels.to_vec();
+                Arc::new(RasterTileSource::new(anim.width, anim.height, first))
+            };
+            let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
+            return Ok(DecodedAsset {
+                key: req.key.clone(),
+                info: ProbeInfo {
+                    format,
+                    native_width: anim.width,
+                    native_height: anim.height,
+                    orientation: ExifOrientation::Normal,
+                    has_alpha: anim.has_alpha,
+                    is_animated,
+                    color_space: anim.color_space,
+                    is_raw_preview_available: false,
+                },
+                source,
+                initial_frame,
+            });
+        }
+
+        // Animated PNG (APNG) path.
+        if format == ImageFormat::Png && png_is_apng(&bytes) {
+            let anim = decode_apng_bgra(&bytes, req.apply_icc_to_srgb, cancel)?;
+            let is_animated = anim.frames.len() > 1;
+            let source: Arc<dyn TileSource> = if is_animated {
+                Arc::new(AnimatedTileSource::new(anim.width, anim.height, anim.frames))
+            } else {
+                let first = anim.frames[0].pixels.to_vec();
+                Arc::new(RasterTileSource::new(anim.width, anim.height, first))
+            };
+            let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
+            return Ok(DecodedAsset {
+                key: req.key.clone(),
+                info: ProbeInfo {
+                    format,
+                    native_width: anim.width,
+                    native_height: anim.height,
+                    orientation: ExifOrientation::Normal,
+                    has_alpha: anim.has_alpha,
+                    is_animated,
+                    color_space: anim.color_space,
+                    is_raw_preview_available: false,
+                },
+                source,
+                initial_frame,
+            });
+        }
+
+        // Animated WebP path.
+        if format == ImageFormat::WebP && webp_is_animated(&bytes) {
+            let anim = decode_webp_animated_bgra(&bytes, req.apply_icc_to_srgb, cancel)?;
+            let is_animated = anim.frames.len() > 1;
+            let source: Arc<dyn TileSource> = if is_animated {
+                Arc::new(AnimatedTileSource::new(anim.width, anim.height, anim.frames))
+            } else {
+                let first = anim.frames[0].pixels.to_vec();
+                Arc::new(RasterTileSource::new(anim.width, anim.height, first))
+            };
+            let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
+            return Ok(DecodedAsset {
+                key: req.key.clone(),
+                info: ProbeInfo {
+                    format,
+                    native_width: anim.width,
+                    native_height: anim.height,
+                    orientation: ExifOrientation::Normal,
+                    has_alpha: anim.has_alpha,
+                    is_animated,
+                    color_space: anim.color_space,
+                    is_raw_preview_available: false,
+                },
+                source,
+                initial_frame,
+            });
+        }
+
+        // JPEG XL path (orientation already applied by jxl-oxide).
+        if format == ImageFormat::Jxl {
+            #[cfg(feature = "jxl")]
+            {
+                let jxl = crate::jxl::decode_jxl_bgra(&bytes, req.apply_icc_to_srgb, cancel)?;
+                let is_animated = jxl.frames.len() > 1;
+                let source: Arc<dyn TileSource> = if is_animated {
+                    Arc::new(AnimatedTileSource::new(jxl.width, jxl.height, jxl.frames))
+                } else {
+                    let first = jxl.frames[0].pixels.to_vec();
+                    Arc::new(RasterTileSource::new(jxl.width, jxl.height, first))
+                };
+                let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
+                return Ok(DecodedAsset {
+                    key: req.key.clone(),
+                    info: ProbeInfo {
+                        format,
+                        native_width: jxl.width,
+                        native_height: jxl.height,
+                        orientation: ExifOrientation::Normal,
+                        has_alpha: jxl.has_alpha,
+                        is_animated,
+                        color_space: jxl.color_space,
+                        is_raw_preview_available: false,
+                    },
+                    source,
+                    initial_frame,
+                });
+            }
+            #[cfg(not(feature = "jxl"))]
+            {
+                return Err(LumenError::UnsupportedFormat("JXL codec feature disabled".into()));
+            }
+        }
+
+        // AVIF path.
+        if format == ImageFormat::Avif {
+            #[cfg(feature = "avif")]
+            {
+                let (rw, rh, rbgra, has_alpha, color_space) =
+                    crate::avif::decode_avif_bgra(&bytes, req.apply_icc_to_srgb, cancel)?;
+                let orientation = if req.apply_exif_orientation {
+                    read_orientation(&bytes)
+                } else {
+                    ExifOrientation::Normal
+                };
+                let (nw, nh, oriented) =
+                    apply_exif_orientation_bgra(rw, rh, rbgra, orientation);
+                let source = Arc::new(RasterTileSource::new(nw, nh, oriented));
+                let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
+                return Ok(DecodedAsset {
+                    key: req.key.clone(),
+                    info: ProbeInfo {
+                        format,
+                        native_width: nw,
+                        native_height: nh,
+                        orientation,
+                        has_alpha,
+                        is_animated: false,
+                        color_space,
+                        is_raw_preview_available: false,
+                    },
+                    source,
+                    initial_frame,
+                });
+            }
+            #[cfg(not(feature = "avif"))]
+            {
+                return Err(LumenError::UnsupportedFormat("AVIF codec feature disabled".into()));
+            }
+        }
+
+        // Camera RAW path (fast embedded JPEG preview or full demosaic).
+        if format == ImageFormat::Raw {
+            #[cfg(feature = "raw")]
+            {
+                let raw = crate::raw::decode_raw_bgra(
+                    &bytes,
+                    req.raw_mode,
+                    req.apply_exif_orientation,
+                    cancel,
+                )?;
+                let source = Arc::new(RasterTileSource::new(raw.width, raw.height, raw.bgra));
+                let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
+                return Ok(DecodedAsset {
+                    key: req.key.clone(),
+                    info: ProbeInfo {
+                        format,
+                        native_width: raw.width,
+                        native_height: raw.height,
+                        orientation: raw.orientation,
+                        has_alpha: false,
+                        is_animated: false,
+                        color_space: raw.color_space,
+                        is_raw_preview_available: raw.is_preview,
+                    },
+                    source,
+                    initial_frame,
+                });
+            }
+            #[cfg(not(feature = "raw"))]
+            {
+                return Err(LumenError::UnsupportedFormat("RAW codec feature disabled".into()));
+            }
+        }
+
+        // Static raster fast path (JPEG / PNG / WebP / BMP / ICO / TIFF / QOI / TGA).
         let orientation = if req.apply_exif_orientation {
             read_orientation(&bytes)
         } else {
             ExifOrientation::Normal
         };
 
-        let (raw_w, raw_h, raw_bgra, has_alpha) = match format {
-            ImageFormat::Jpeg => Self::decode_jpeg_bgra(&bytes)?,
-            ImageFormat::Png => Self::decode_png_bgra(&bytes)?,
-            ImageFormat::WebP => Self::decode_webp_bgra(&bytes)?,
-            _ => Self::decode_fallback_bgra(&bytes)?,
+        let (raw_w, raw_h, raw_bgra, has_alpha, color_space) = match format {
+            ImageFormat::Jpeg => Self::decode_jpeg_bgra(&bytes, req.apply_icc_to_srgb)?,
+            ImageFormat::Png => Self::decode_png_bgra(&bytes, req.apply_icc_to_srgb)?,
+            ImageFormat::WebP => Self::decode_webp_bgra(&bytes, req.apply_icc_to_srgb)?,
+            _ => {
+                let (w, h, b, a) = Self::decode_fallback_bgra(&bytes)?;
+                (w, h, b, a, ColorSpaceInfo::SRgb)
+            }
         };
 
         if cancel.is_cancelled() {
@@ -221,13 +595,7 @@ impl ImageDecoder for LumenDecoder {
             native_height,
             oriented_bgra,
         ));
-
-        let initial_frame = if let Some((tw, th)) = req.target_viewport_px {
-            let (fit_w, fit_h) = fit_within_bounds(native_width, native_height, tw, th);
-            Some(source.render_viewport_frame(fit_w, fit_h, TransformState::default(), true)?)
-        } else {
-            None
-        };
+        let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
 
         if cancel.is_cancelled() {
             return Err(LumenError::Cancelled);
@@ -242,7 +610,7 @@ impl ImageDecoder for LumenDecoder {
                 orientation,
                 has_alpha,
                 is_animated: false,
-                color_space: ColorSpaceInfo::SRgb,
+                color_space,
                 is_raw_preview_available: false,
             },
             source,
@@ -263,7 +631,6 @@ impl ImageDecoder for LumenDecoder {
 
     fn compute_histogram(&self, source: &dyn TileSource) -> HistogramData {
         let (w, h) = source.native_size();
-        // Downsample very large images before histogramming for sub-millisecond responsiveness.
         let (sw, sh) = if w.max(h) > 1024 {
             fit_within_bounds(w, h, 1024, 1024)
         } else {
@@ -280,7 +647,6 @@ impl ImageDecoder for LumenDecoder {
             hist.red[r as usize] += 1;
             hist.green[g as usize] += 1;
             hist.blue[b as usize] += 1;
-            // Rec.709 integer luminance approximation.
             let y = ((r as u32 * 54 + g as u32 * 183 + b as u32 * 19) >> 8) as usize;
             hist.luma[y.min(255)] += 1;
         }
@@ -359,6 +725,20 @@ impl ImageDecoder for LumenDecoder {
     }
 }
 
+fn make_initial_frame(
+    source: &dyn TileSource,
+    target_viewport_px: Option<(u32, u32)>,
+) -> Result<Option<DecodedFrame>, LumenError> {
+    let Some((tw, th)) = target_viewport_px else {
+        return Ok(None);
+    };
+    let (nw, nh) = source.native_size();
+    let (fit_w, fit_h) = fit_within_bounds(nw, nh, tw, th);
+    let mut frame = source.render_viewport_frame(fit_w, fit_h, TransformState::default(), true)?;
+    frame.format = PixelFormat::Bgra8;
+    Ok(Some(frame))
+}
+
 /// Computes aspect-preserving dimensions that fit inside `(max_w, max_h)` without upscaling.
 fn fit_within_bounds(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
@@ -377,8 +757,9 @@ fn fit_within_bounds(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u3
 mod tests {
     use super::*;
     use image::{ImageFormat as ImgFmt, Rgba, RgbaImage};
-    use lumen_core::{GenerationTracker, ImageKey, TileCoord};
+    use lumen_core::{GenerationTracker, TileCoord};
     use std::path::PathBuf;
+    use std::time::SystemTime;
 
     fn make_solid_png_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
         let img = RgbaImage::from_pixel(w, h, Rgba(rgba));
@@ -400,26 +781,45 @@ mod tests {
     fn sniff_and_decode_png_jpeg_webp_to_bgra() {
         let png = make_solid_png_bytes(32, 16, [200, 100, 50, 255]);
         assert_eq!(LumenDecoder::sniff_format(&png, Path::new("x.bin")), ImageFormat::Png);
-        let (pw, ph, pbgra, _) = LumenDecoder::decode_png_bgra(&png).unwrap();
+        let (pw, ph, pbgra, _, _) = LumenDecoder::decode_png_bgra(&png, false).unwrap();
         assert_eq!((pw, ph), (32, 16));
-        assert_eq!(&pbgra[0..4], &[50, 100, 200, 255]); // BGRA order!
+        assert_eq!(&pbgra[0..4], &[50, 100, 200, 255]);
 
         let jpg = make_solid_jpeg_bytes(32, 16, [240, 20, 10]);
         assert_eq!(LumenDecoder::sniff_format(&jpg, Path::new("x.bin")), ImageFormat::Jpeg);
-        let (jw, jh, jbgra, _) = LumenDecoder::decode_jpeg_bgra(&jpg).unwrap();
+        let (jw, jh, jbgra, _, _) = LumenDecoder::decode_jpeg_bgra(&jpg, false).unwrap();
         assert_eq!((jw, jh), (32, 16));
-        assert!(jbgra[2] > 220 && jbgra[0] < 35); // R > 220, B < 35 in BGRA!
+        assert!(jbgra[2] > 220 && jbgra[0] < 35);
 
-        // WebP encode via image-webp
         let mut webp = Vec::new();
         let rgba_raw = [10u8, 200, 40, 255].repeat(8 * 8);
         image_webp::WebPEncoder::new(&mut webp)
             .encode(&rgba_raw, 8, 8, image_webp::ColorType::Rgba8)
             .unwrap();
         assert_eq!(LumenDecoder::sniff_format(&webp, Path::new("x.bin")), ImageFormat::WebP);
-        let (ww, wh, wbgra, _) = LumenDecoder::decode_webp_bgra(&webp).unwrap();
+        let (ww, wh, wbgra, _, _) = LumenDecoder::decode_webp_bgra(&webp, false).unwrap();
         assert_eq!((ww, wh), (8, 8));
         assert_eq!(wbgra.len(), 8 * 8 * 4);
+    }
+
+    #[test]
+    fn sniff_extended_formats() {
+        assert_eq!(
+            LumenDecoder::sniff_format(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>", Path::new("a.xml")),
+            ImageFormat::Svg
+        );
+        assert_eq!(
+            LumenDecoder::sniff_format(b"\xFF\x0A\x00\x00", Path::new("a.bin")),
+            ImageFormat::Jxl
+        );
+        assert_eq!(
+            LumenDecoder::sniff_format(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00", Path::new("a.bin")),
+            ImageFormat::Avif
+        );
+        assert_eq!(
+            LumenDecoder::sniff_format(b"II*\0\x08\x00\x00\x00", Path::new("photo.cr2")),
+            ImageFormat::Raw
+        );
     }
 
     #[test]
@@ -450,11 +850,28 @@ mod tests {
     }
 
     #[test]
+    fn decode_thumbnail_fits_aspect_ratio() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("lumen_thumb_src_{nanos}.png"));
+        let png = make_solid_png_bytes(400, 200, [12, 34, 56, 255]);
+        fs::write(&path, png).unwrap();
+
+        let frame = LumenDecoder::new()
+            .decode_thumbnail(&path, 128, &GenerationTracker::never_cancelled())
+            .unwrap();
+        assert_eq!((frame.width, frame.height), (128, 64));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn cancelled_token_aborts_decode() {
         let tracker = Arc::new(GenerationTracker::new());
         let g1 = tracker.next_nav();
         let tok = tracker.token_for_nav(g1);
-        tracker.next_nav(); // invalidate g1
+        tracker.next_nav();
 
         let req = DecodeRequest::fast_viewport(
             ImageKey::from_path_only(PathBuf::from("/nonexistent.jpg")),

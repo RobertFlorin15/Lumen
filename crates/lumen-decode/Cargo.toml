@@ -12,20 +12,30 @@ cms-moxcms = ["dep:moxcms"]
 cms-qcms = ["dep:qcms"]
 cms-lcms2 = ["dep:lcms2"]
 
-# Phase 2 extended codecs (placeholders wired for clean feature matrix)
-svg = []
-jxl = []
-avif = []
-raw = []
+# Phase 2 extended codecs
+svg = ["dep:resvg"]
+jxl = ["dep:jxl-oxide"]
+avif = ["dep:avif-parse", "dep:rav1d", "dep:yuv"]
+avif-asm = ["avif", "rav1d/asm"]
+raw = ["dep:rawler"]
+formats-full = ["svg", "jxl", "avif", "raw"]
 
 [dependencies]
 lumen-core.workspace = true
 zune-jpeg.workspace = true
 zune-png.workspace = true
 image-webp.workspace = true
+gif.workspace = true
+png.workspace = true
 image = { workspace = true, features = ["bmp", "ico", "tiff", "qoi", "tga", "gif", "png", "jpeg"] }
 fast_image_resize.workspace = true
 kamadak-exif.workspace = true
 moxcms = { workspace = true, optional = true }
 qcms = { workspace = true, optional = true }
 lcms2 = { workspace = true, optional = true }
+resvg = { workspace = true, optional = true }
+jxl-oxide = { workspace = true, optional = true }
+avif-parse = { workspace = true, optional = true }
+rav1d = { workspace = true, optional = true }
+yuv = { workspace = true, optional = true }
+rawler = { workspace = true, optional = true }
