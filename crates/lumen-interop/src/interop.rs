@@ -9,6 +9,7 @@ use lumen_core::{
 
 use crate::chooser;
 use crate::clipboard::LinuxClipboard;
+use crate::ocr;
 use crate::open_with;
 use crate::portal;
 use crate::print;
@@ -169,5 +170,9 @@ impl DesktopInterop for LinuxDesktopInterop {
 
     fn write_photo_triage(&self, path: &Path, state: PhotoTriage) -> Result<(), LumenError> {
         triage::write_photo_triage(path, state)
+    }
+
+    fn run_local_ocr(&self, png_bytes: &[u8]) -> Result<String, LumenError> {
+        ocr::run_tesseract_ocr(png_bytes)
     }
 }

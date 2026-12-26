@@ -65,6 +65,16 @@ pub fn parse_config(input: &str) -> LumenConfig {
                     cfg.gpu_budget_mib = n;
                 }
             }
+            "single_instance" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    cfg.single_instance = b;
+                }
+            }
+            "auto_detect_qr" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    cfg.auto_detect_qr = b;
+                }
+            }
             _ => {}
         }
     }
@@ -85,6 +95,8 @@ slideshow_interval_secs = {}
 checkerboard_style = \"{}\" # \"default\" | \"subtle\" | \"high-contrast\" | \"solid\"
 ram_budget_mib = {}
 gpu_budget_mib = {}
+single_instance = {}
+auto_detect_qr = {}
 ",
         escape_toml_string(&cfg.theme_mode),
         cfg.sort_order.slug(),
@@ -93,6 +105,8 @@ gpu_budget_mib = {}
         cfg.checkerboard_style.slug(),
         cfg.ram_budget_mib,
         cfg.gpu_budget_mib,
+        cfg.single_instance,
+        cfg.auto_detect_qr,
     )
 }
 
@@ -170,6 +184,8 @@ mod tests {
             checkerboard_style: CheckerboardStyle::HighContrast,
             ram_budget_mib: 512,
             gpu_budget_mib: 256,
+            single_instance: true,
+            auto_detect_qr: false,
         };
         let toml = serialize_config(&cfg);
         let parsed = parse_config(&toml);
@@ -191,5 +207,7 @@ checkerboard_style = \"solid\"
         assert_eq!(p2.sort_order, SortOrder::SizeDesc);
         assert_eq!(p2.checkerboard_style, CheckerboardStyle::Solid);
         assert_eq!(p2.theme_mode, "auto");
+        assert!(!p2.single_instance);
+        assert!(p2.auto_detect_qr);
     }
 }
