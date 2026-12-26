@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/RobertFlorin15/Lumen"
@@ -41,6 +41,7 @@ yuv = "0.8"
 rawler = "0.8"
 fast_image_resize = "6.2"
 kamadak-exif = "0.6"
+rqrr = "0.11"
 moxcms = "0.9"
 qcms = "0.3"
 lcms2 = "6.3"

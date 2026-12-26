@@ -19,7 +19,8 @@ avif = ["dep:avif-parse", "dep:rav1d", "dep:yuv"]
 avif-asm = ["avif", "rav1d/asm"]
 heif = ["dep:libc"]
 raw = ["dep:rawler"]
-formats-full = ["svg", "jxl", "avif", "heif", "raw"]
+qr = ["dep:rqrr"]
+formats-full = ["svg", "jxl", "avif", "heif", "raw", "qr"]
 
 [dependencies]
 lumen-core.workspace = true
@@ -42,6 +43,7 @@ rav1d = { workspace = true, optional = true }
 yuv = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 rawler = { workspace = true, optional = true }
+rqrr = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

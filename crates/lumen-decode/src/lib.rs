@@ -14,6 +14,7 @@ pub mod jxl;
 #[cfg(feature = "raw")]
 pub mod raw;
 pub mod resize;
+pub mod smart;
 #[cfg(feature = "svg")]
 pub mod svg;
 pub mod tile_source;
