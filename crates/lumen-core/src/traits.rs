@@ -190,4 +190,6 @@ pub trait DesktopInterop: Send + Sync {
     fn read_photo_triage(&self, path: &Path) -> PhotoTriage;
 
     fn write_photo_triage(&self, path: &Path, triage: PhotoTriage) -> Result<(), LumenError>;
+
+    fn run_local_ocr(&self, png_bytes: &[u8]) -> Result<String, LumenError>;
 }

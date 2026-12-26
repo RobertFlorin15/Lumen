@@ -872,6 +872,8 @@ pub struct LumenConfig {
     pub checkerboard_style: CheckerboardStyle,
     pub ram_budget_mib: usize,
     pub gpu_budget_mib: usize,
+    pub single_instance: bool,
+    pub auto_detect_qr: bool,
 }
 
 impl Default for LumenConfig {
@@ -884,8 +886,36 @@ impl Default for LumenConfig {
             checkerboard_style: CheckerboardStyle::Default,
             ram_budget_mib: 384,
             gpu_budget_mib: 128,
+            single_instance: false,
+            auto_detect_qr: true,
         }
     }
+}
+
+/// Decoded payload extracted from an on-image QR code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrPayload {
+    pub content: String,
+    pub is_url: bool,
+}
+
+impl QrPayload {
+    pub fn new(content: String) -> Self {
+        let trimmed = content.trim().to_string();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_url = lower.starts_with("https://") || lower.starts_with("http://");
+        Self {
+            content: trimmed,
+            is_url,
+        }
+    }
+}
+
+/// A visually similar photo in the current folder ranked by perceptual dHash Hamming distance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimilarityMatch {
+    pub path: PathBuf,
+    pub distance: u32,
 }
 
 impl LumenConfig {
@@ -1227,5 +1257,25 @@ mod tests {
         assert!(GridFilter::Rated.matches(picked));
         assert!(!GridFilter::Rated.matches(rejected));
         assert_eq!(picked.stars_label(), "★★★★");
+    }
+
+    #[test]
+    fn qr_payload_classifies_http_urls_and_config_defaults_v04() {
+        let url = QrPayload::new("  https://example.com/path?a=1  ".into());
+        assert_eq!(url.content, "https://example.com/path?a=1");
+        assert!(url.is_url);
+
+        let http_upper = QrPayload::new("HTTP://localhost:8080".into());
+        assert!(http_upper.is_url);
+
+        let plain = QrPayload::new("WIFI:T:WPA;S:Home;P:secret;;".into());
+        assert!(!plain.is_url);
+
+        let js = QrPayload::new("javascript:alert(1)".into());
+        assert!(!js.is_url);
+
+        let cfg = LumenConfig::default();
+        assert!(!cfg.single_instance);
+        assert!(cfg.auto_detect_qr);
     }
 }
