@@ -5,21 +5,24 @@ use lumen_core::{
     ThumbnailSize, TrashReceipt, WatchHandle,
 };
 
+use crate::thumbnails::FreedesktopThumbnailCache;
 use crate::trash::XdgTrash;
 
 /// Native Linux / Ubuntu / GNOME implementation of `DesktopInterop`.
 ///
-/// Phase 1 ships full XDG Trash 1.0 + Undo. Phase 2–4 plug in Freedesktop shared thumbnails,
-/// Mutter-safe clipboard bridging, and `org.freedesktop.portal.Settings` live sync.
-#[derive(Debug, Default, Clone, Copy)]
+/// Ships XDG Trash 1.0 + Undo and Freedesktop shared thumbnail caching.
+/// Phase 3–4 plug in Mutter-safe clipboard bridging and `org.freedesktop.portal.Settings` live sync.
+#[derive(Debug, Default, Clone)]
 pub struct LinuxDesktopInterop {
     trash: XdgTrash,
+    thumbnails: FreedesktopThumbnailCache,
 }
 
 impl LinuxDesktopInterop {
     pub fn new() -> Self {
         Self {
             trash: XdgTrash::new(),
+            thumbnails: FreedesktopThumbnailCache::new(),
         }
     }
 }
@@ -33,17 +36,17 @@ impl DesktopInterop for LinuxDesktopInterop {
         self.trash.restore_from_trash(receipt)
     }
 
-    fn read_cached_thumbnail(&self, _key: &ImageKey, _size: ThumbnailSize) -> Option<DecodedFrame> {
-        None
+    fn read_cached_thumbnail(&self, key: &ImageKey, size: ThumbnailSize) -> Option<DecodedFrame> {
+        self.thumbnails.read(key, size)
     }
 
     fn write_cached_thumbnail(
         &self,
-        _key: &ImageKey,
-        _size: ThumbnailSize,
-        _frame: &DecodedFrame,
+        key: &ImageKey,
+        size: ThumbnailSize,
+        frame: &DecodedFrame,
     ) -> Result<(), LumenError> {
-        Ok(())
+        self.thumbnails.write(key, size, frame)
     }
 
     fn read_portal_appearance(&self) -> PortalAppearance {

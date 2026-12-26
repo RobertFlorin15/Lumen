@@ -16,3 +16,5 @@ lumen-core.workspace = true
 notify.workspace = true
 percent-encoding.workspace = true
 libc.workspace = true
+md-5.workspace = true
+png.workspace = true
