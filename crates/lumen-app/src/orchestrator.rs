@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,10 +8,10 @@ use std::thread;
 use flume::{Receiver, Sender};
 use lumen_core::{
     DecodeRequest, DesktopInterop, FolderEntry, FolderEvent, FolderSource, GenerationTracker,
-    ImageCache, ImageDecoder, ImageKey, LruImageCache, LumenError, PrefetchPlanner, SortOrder,
-    TransformState, WatchHandle,
+    ImageCache, ImageDecoder, ImageKey, LruImageCache, LumenError, PrefetchPlanner, RawDecodeMode,
+    SortOrder, ThumbnailSize, TileCoord, TransformState, WatchHandle,
 };
-use lumen_decode::LumenDecoder;
+use lumen_decode::{LumenDecoder, render_scaled_animation_frames};
 use lumen_interop::{LinuxDesktopInterop, LinuxFolderSource, save_theme_slug};
 use lumen_ui::{BackendEvent, UiCommand};
 use parking_lot::{Condvar, Mutex};
@@ -33,6 +33,19 @@ enum DecodeTask {
         viewport_px: (u32, u32),
         transform: TransformState,
         high_quality: bool,
+    },
+    RenderTile {
+        key: ImageKey,
+        nav_gen: u64,
+        tile_gen: u64,
+        transform: TransformState,
+        coord: TileCoord,
+    },
+    DevelopRawFull {
+        key: ImageKey,
+        nav_gen: u64,
+        viewport_px: (u32, u32),
+        transform: TransformState,
     },
     WarmNeighbor {
         key: ImageKey,
@@ -66,7 +79,7 @@ impl Ord for PrioritizedJob {
     fn cmp(&self, other: &Self) -> Ordering {
         self.priority
             .cmp(&other.priority)
-            .then_with(|| other.seq.cmp(&self.seq)) // FIFO within the same priority
+            .then_with(|| other.seq.cmp(&self.seq))
     }
 }
 
@@ -202,8 +215,24 @@ impl DecodePool {
                     return;
                 }
 
-                // Reuse precomputed initial_frame when identity transform matches target size.
-                let frame = if transform.is_identity()
+                let animation_frames = if let Some(seq) = asset.source.animation_frames()
+                    && seq.len() > 1
+                {
+                    render_scaled_animation_frames(
+                        seq,
+                        viewport_px.0,
+                        viewport_px.1,
+                        transform,
+                        high_quality,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+
+                let frame = if let Some(first) = animation_frames.as_ref().and_then(|s| s.first()) {
+                    first.clone()
+                } else if transform.is_identity()
                     && let Some(init) = &asset.initial_frame
                     && init.width >= viewport_px.0.saturating_mul(9) / 10
                     && init.height >= viewport_px.1.saturating_mul(9) / 10
@@ -240,6 +269,107 @@ impl DecodePool {
                     format: asset.info.format,
                     has_alpha: asset.info.has_alpha,
                     transform,
+                    is_vector: asset.source.is_vector(),
+                    is_raw_preview: asset.info.is_raw_preview_available,
+                    color_space: asset.info.color_space.clone(),
+                    animation_frames,
+                });
+            }
+            DecodeTask::RenderTile {
+                key,
+                nav_gen,
+                tile_gen,
+                transform,
+                coord,
+            } => {
+                if generations.is_shutdown()
+                    || generations.current_nav() != nav_gen
+                    || generations.current_tile() != tile_gen
+                {
+                    return;
+                }
+                let Some(asset) = cache.get(&key) else {
+                    return;
+                };
+                let Ok(frame) = asset.source.render_tile_transformed(coord, transform) else {
+                    return;
+                };
+                if generations.current_nav() != nav_gen || generations.current_tile() != tile_gen {
+                    return;
+                }
+                let _ = event_tx.send(BackendEvent::TileReady {
+                    key,
+                    nav_gen,
+                    tile_gen,
+                    transform,
+                    coord,
+                    frame,
+                });
+            }
+            DecodeTask::DevelopRawFull {
+                key,
+                nav_gen,
+                viewport_px,
+                transform,
+            } => {
+                if generations.is_shutdown() || generations.current_nav() != nav_gen {
+                    return;
+                }
+                let cancel = generations.token_for_nav(nav_gen);
+                let req = DecodeRequest {
+                    key: key.clone(),
+                    target_viewport_px: Some(viewport_px),
+                    raw_mode: RawDecodeMode::FullDemosaic,
+                    apply_icc_to_srgb: true,
+                    apply_exif_orientation: true,
+                };
+                let decoded = match decoder.decode(&req, &cancel) {
+                    Ok(d) => d,
+                    Err(LumenError::Cancelled) => return,
+                    Err(err) => {
+                        let _ = event_tx.send(BackendEvent::ToastError(format!(
+                            "RAW develop failed: {err}"
+                        )));
+                        return;
+                    }
+                };
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let arc = Arc::new(decoded);
+                cache.set_pinned([key.clone()]);
+                cache.insert(key.clone(), Arc::clone(&arc));
+
+                let frame = if transform.is_identity()
+                    && let Some(init) = &arc.initial_frame
+                {
+                    init.clone()
+                } else {
+                    match arc.source.render_viewport_frame(
+                        viewport_px.0,
+                        viewport_px.1,
+                        transform,
+                        true,
+                    ) {
+                        Ok(f) => f,
+                        Err(_) => return,
+                    }
+                };
+                if generations.current_nav() != nav_gen {
+                    return;
+                }
+                let _ = event_tx.send(BackendEvent::FrameReady {
+                    key,
+                    nav_gen,
+                    frame,
+                    native_size: arc.source.native_size(),
+                    format: arc.info.format,
+                    has_alpha: arc.info.has_alpha,
+                    transform,
+                    is_vector: false,
+                    is_raw_preview: false,
+                    color_space: arc.info.color_space.clone(),
+                    animation_frames: None,
                 });
             }
             DecodeTask::WarmNeighbor {
@@ -293,6 +423,9 @@ impl DecodePool {
                         format: asset.info.format,
                         has_alpha: asset.info.has_alpha,
                         transform: TransformState::default(),
+                        is_vector: asset.source.is_vector(),
+                        is_raw_preview: asset.info.is_raw_preview_available,
+                        color_space: asset.info.color_space.clone(),
                     });
                 }
             }
@@ -314,11 +447,112 @@ impl Drop for DecodePool {
     }
 }
 
-/// Fast-start backend coordinator tying together `DecodePool`, `LruImageCache`,
-/// `LinuxFolderSource` (`inotify`), and `LinuxDesktopInterop` (XDG Trash 1.0 + Undo).
+struct ThumbQueueState {
+    jobs: VecDeque<(FolderEntry, ThumbnailSize)>,
+    shutdown: bool,
+}
+
+/// Isolated 2-thread thumbnail pool so filmstrip scrolling never starves `DecodePool`.
+struct ThumbPool {
+    state: Arc<(Mutex<ThumbQueueState>, Condvar)>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl ThumbPool {
+    fn start(generations: Arc<GenerationTracker>, event_tx: Sender<BackendEvent>) -> Self {
+        let state = Arc::new((
+            Mutex::new(ThumbQueueState {
+                jobs: VecDeque::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let mut workers = Vec::with_capacity(2);
+        for i in 0..2 {
+            let shared = Arc::clone(&state);
+            let generations = Arc::clone(&generations);
+            let event_tx = event_tx.clone();
+            let handle = thread::Builder::new()
+                .name(format!("lumen-thumb-{i}"))
+                .spawn(move || {
+                    let decoder = LumenDecoder::new();
+                    let interop = LinuxDesktopInterop::new();
+                    loop {
+                        let (entry, size) = {
+                            let (lock, cvar) = &*shared;
+                            let mut guard = lock.lock();
+                            loop {
+                                if guard.shutdown {
+                                    return;
+                                }
+                                if let Some(job) = guard.jobs.pop_front() {
+                                    break job;
+                                }
+                                cvar.wait(&mut guard);
+                            }
+                        };
+                        if generations.is_shutdown() {
+                            return;
+                        }
+                        let key = entry.image_key();
+                        if let Some(frame) = interop.read_cached_thumbnail(&key, size) {
+                            let _ = event_tx.send(BackendEvent::ThumbnailReady { key, frame });
+                            continue;
+                        }
+                        let cancel = GenerationTracker::never_cancelled();
+                        if let Ok(frame) =
+                            decoder.decode_thumbnail(&entry.path, size.max_edge_px(), &cancel)
+                        {
+                            let _ = interop.write_cached_thumbnail(&key, size, &frame);
+                            let _ = event_tx.send(BackendEvent::ThumbnailReady { key, frame });
+                        }
+                    }
+                })
+                .expect("failed to spawn thumbnail worker thread");
+            workers.push(handle);
+        }
+
+        Self { state, workers }
+    }
+
+    /// Replaces the pending queue with the latest visible filmstrip batch so fast scrolling
+    /// over thousands of photos never accumulates stale thumbnail work.
+    fn replace_batch(&self, entries: Vec<FolderEntry>, size: ThumbnailSize) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock();
+        if guard.shutdown {
+            return;
+        }
+        guard.jobs.clear();
+        for entry in entries {
+            guard.jobs.push_back((entry, size));
+        }
+        cvar.notify_all();
+    }
+}
+
+impl Drop for ThumbPool {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock();
+            guard.shutdown = true;
+            guard.jobs.clear();
+            cvar.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Fast-start backend coordinator tying together `DecodePool`, isolated `ThumbPool`,
+/// `LruImageCache`, `LinuxFolderSource` (`inotify`), and `LinuxDesktopInterop`.
 pub struct Orchestrator {
     generations: Arc<GenerationTracker>,
     _pool: Arc<DecodePool>,
+    _thumb_pool: Arc<ThumbPool>,
     _coord_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -331,14 +565,17 @@ impl Orchestrator {
     ) -> Self {
         let cache = Arc::new(LruImageCache::with_default_budget());
         let generations = Arc::new(GenerationTracker::new());
-        let initial_nav = generations.next_nav(); // 1
+        let initial_nav = generations.next_nav();
         let pool = Arc::new(DecodePool::start(
             Arc::clone(&cache),
             Arc::clone(&generations),
             event_tx.clone(),
         ));
+        let thumb_pool = Arc::new(ThumbPool::start(
+            Arc::clone(&generations),
+            event_tx.clone(),
+        ));
 
-        // Canonicalize target once on startup.
         let resolved_target = initial_target.map(|p| fs::canonicalize(&p).unwrap_or(p));
         let (target_dir, initial_file) = match &resolved_target {
             Some(path) if path.is_dir() => (Some(path.clone()), None),
@@ -366,6 +603,7 @@ impl Orchestrator {
         }
 
         let pool_for_coord = Arc::clone(&pool);
+        let thumb_for_coord = Arc::clone(&thumb_pool);
         let gen_for_coord = Arc::clone(&generations);
         let coord_handle = thread::Builder::new()
             .name("lumen-coordinator".into())
@@ -376,6 +614,7 @@ impl Orchestrator {
                     initial_viewport_px,
                     initial_nav,
                     pool_for_coord,
+                    thumb_for_coord,
                     cache,
                     gen_for_coord,
                     event_tx,
@@ -387,6 +626,7 @@ impl Orchestrator {
         Self {
             generations,
             _pool: pool,
+            _thumb_pool: thumb_pool,
             _coord_handle: Some(coord_handle),
         }
     }
@@ -410,6 +650,7 @@ fn run_coordinator(
     initial_viewport_px: (u32, u32),
     initial_nav: u64,
     pool: Arc<DecodePool>,
+    thumb_pool: Arc<ThumbPool>,
     cache: Arc<LruImageCache>,
     generations: Arc<GenerationTracker>,
     event_tx: Sender<BackendEvent>,
@@ -437,7 +678,6 @@ fn run_coordinator(
                 active_index,
             });
 
-            // If a directory (not a file) was opened, load its first image now.
             if initial_file.is_none()
                 && let Some(idx) = active_index
                 && let Some(entry) = entries.get(idx)
@@ -533,6 +773,48 @@ fn run_coordinator(
                         high_quality,
                     },
                 );
+            }
+            CoordMsg::Ui(UiCommand::RequestTiles {
+                key,
+                nav_gen,
+                tile_gen,
+                transform,
+                coords,
+            }) => {
+                generations.set_nav(nav_gen);
+                generations.set_tile(tile_gen);
+                for coord in coords {
+                    pool.submit(
+                        JobPriority::P1Interactive,
+                        DecodeTask::RenderTile {
+                            key: key.clone(),
+                            nav_gen,
+                            tile_gen,
+                            transform,
+                            coord,
+                        },
+                    );
+                }
+            }
+            CoordMsg::Ui(UiCommand::DevelopRawFull {
+                key,
+                nav_gen,
+                viewport_px,
+                transform,
+            }) => {
+                generations.set_nav(nav_gen);
+                pool.submit(
+                    JobPriority::P1Interactive,
+                    DecodeTask::DevelopRawFull {
+                        key,
+                        nav_gen,
+                        viewport_px,
+                        transform,
+                    },
+                );
+            }
+            CoordMsg::Ui(UiCommand::RequestThumbnails { entries, size }) => {
+                thumb_pool.replace_batch(entries, size);
             }
             CoordMsg::Ui(UiCommand::TrashCurrent { path }) => {
                 let filename = path
@@ -673,7 +955,6 @@ fn schedule_prefetch(
         let Some(entry) = entries.get(idx) else {
             continue;
         };
-        // Pre-warm Tier-1 frames directly into the GPU atlas for the 2 closest neighbors.
         let send_tier1 = rank < 2;
         pool.submit(
             JobPriority::P3Prefetch,

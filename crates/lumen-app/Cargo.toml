@@ -11,7 +11,7 @@ name = "lumen"
 path = "src/main.rs"
 
 [features]
-default = ["wayland", "cms-moxcms"]
+default = ["wayland", "cms-moxcms", "formats-full"]
 wayland = ["gpui_platform/wayland", "lumen-interop/wayland"]
 x11 = ["gpui_platform/x11", "lumen-interop/x11"]
 
