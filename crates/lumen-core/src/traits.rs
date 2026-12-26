@@ -5,8 +5,8 @@ use crate::cancel::CancellationToken;
 use crate::error::LumenError;
 use crate::types::{
     CacheStats, ClipboardPayload, DecodeRequest, DecodedAsset, DecodedFrame, ExifMetadata,
-    ExportRequest, FolderEntry, FolderEvent, HistogramData, ImageKey, PortalAppearance, ProbeInfo,
-    SortOrder, ThumbnailSize, TileCoord, TransformState, TrashReceipt,
+    ExportRequest, FolderEntry, FolderEvent, HistogramData, ImageKey, PortalAppearance,
+    PrintOutcome, ProbeInfo, SortOrder, ThumbnailSize, TileCoord, TransformState, TrashReceipt,
 };
 
 /// Source of viewport-scaled Tier-1 frames, fixed 512×512 Tier-2 tiles, and exact pixel samples.
@@ -157,4 +157,11 @@ pub trait DesktopInterop: Send + Sync {
 
     fn copy_to_clipboard(&self, payload: ClipboardPayload) -> Result<(), LumenError>;
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), LumenError>;
+    fn print_image_jpeg(
+        &self,
+        title: &str,
+        jpeg_bytes: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<PrintOutcome, LumenError>;
 }

@@ -40,6 +40,7 @@ pub enum ImageFormat {
     Svg,
     Jxl,
     Avif,
+    Heif,
     Raw,
     Tiff,
     Bmp,
@@ -61,6 +62,7 @@ impl ImageFormat {
             "svg" | "svgz" => Self::Svg,
             "jxl" => Self::Jxl,
             "avif" => Self::Avif,
+            "heic" | "heif" | "hif" => Self::Heif,
             "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "raf" | "rw2" | "pef" | "srw" => {
                 Self::Raw
             }
@@ -84,6 +86,7 @@ impl ImageFormat {
                 | Self::Svg
                 | Self::Jxl
                 | Self::Avif
+                | Self::Heif
                 | Self::Raw
                 | Self::Tiff
                 | Self::Bmp
@@ -102,6 +105,7 @@ impl ImageFormat {
             Self::Svg => "SVG",
             Self::Jxl => "JPEG XL",
             Self::Avif => "AVIF",
+            Self::Heif => "HEIF",
             Self::Raw => "RAW",
             Self::Tiff => "TIFF",
             Self::Bmp => "BMP",
@@ -515,6 +519,12 @@ pub enum ClipboardPayload {
     Text(String),
     PngBytes(Vec<u8>),
     FileUri(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintOutcome {
+    Sent,
+    Cancelled,
 }
 
 /// A magnified square RGBA8 pixel patch centered on `(center_x, center_y)` for the Color Picker loupe.
