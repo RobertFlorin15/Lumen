@@ -18,12 +18,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            pkg-config libfreetype-dev libheif1 \
             libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev \
             libfontconfig1-dev desktop-file-utils appstream
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy
 

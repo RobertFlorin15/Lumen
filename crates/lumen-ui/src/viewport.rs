@@ -674,14 +674,9 @@ pub fn paint_annotations(
                             );
                         }
                     }
-                    if annotate_active {
+                    if annotate_active && is_selected {
                         let b = Bounds::new(point(px(lx), px(ty)), size(px(w), px(h)));
-                        let outline_color = if is_selected {
-                            accent
-                        } else {
-                            rgba(0xFFFFFF66).into()
-                        };
-                        window.paint_quad(gpui::outline(b, outline_color, gpui::BorderStyle::Solid));
+                        window.paint_quad(gpui::outline(b, accent, gpui::BorderStyle::Solid));
                     }
                 }
                 AnnotationTool::Highlight => {
