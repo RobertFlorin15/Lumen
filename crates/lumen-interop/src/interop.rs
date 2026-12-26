@@ -7,6 +7,7 @@ use lumen_core::{
 };
 
 use crate::clipboard::LinuxClipboard;
+use crate::portal;
 use crate::thumbnails::FreedesktopThumbnailCache;
 use crate::trash::XdgTrash;
 
@@ -54,14 +55,14 @@ impl DesktopInterop for LinuxDesktopInterop {
     }
 
     fn read_portal_appearance(&self) -> PortalAppearance {
-        PortalAppearance::default()
+        portal::read_portal_appearance()
     }
 
     fn subscribe_portal_appearance(
         &self,
-        _on_change: Box<dyn Fn(PortalAppearance) + Send + Sync>,
+        on_change: Box<dyn Fn(PortalAppearance) + Send + Sync>,
     ) -> Result<WatchHandle, LumenError> {
-        Ok(WatchHandle::new(()))
+        portal::subscribe_portal_appearance(on_change)
     }
 
     fn copy_to_clipboard(&self, payload: ClipboardPayload) -> Result<(), LumenError> {
