@@ -2,7 +2,7 @@
 Name=Lumen
 GenericName=Image Viewer
 Comment=Ultra-fast GPU-accelerated Linux image viewer
-Exec=lumen %U
+Exec=lumen %F
 Icon=io.github.lumen.Lumen
 Terminal=false
 Type=Application

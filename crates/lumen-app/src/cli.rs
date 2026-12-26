@@ -1,7 +1,60 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use lexopt::prelude::*;
 use lumen_ui::ThemeKind;
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_path_arg(raw: OsString) -> PathBuf {
+    let Some(s) = raw.to_str() else {
+        return PathBuf::from(raw);
+    };
+    let Some(rest) = s.strip_prefix("file://") else {
+        return PathBuf::from(raw);
+    };
+    let rest = if let Some(after_host) = rest.strip_prefix("localhost/") {
+        format!("/{after_host}")
+    } else {
+        rest.to_string()
+    };
+    let decoded = percent_decode_bytes(&rest);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(decoded))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&decoded).into_owned())
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct CliArgs {
@@ -54,7 +107,7 @@ impl CliArgs {
                 }
                 Value(val) => {
                     if args.target.is_none() {
-                        args.target = Some(PathBuf::from(val));
+                        args.target = Some(parse_path_arg(val));
                     }
                 }
                 other => {
@@ -84,5 +137,30 @@ OPTIONS:
     -h, --help                      Print help information
     -V, --version                   Print version information
 "
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_path_arg_decodes_file_uris_and_keeps_plain_paths() {
+        assert_eq!(
+            parse_path_arg(OsString::from("/tmp/plain photo.jpg")),
+            PathBuf::from("/tmp/plain photo.jpg")
+        );
+        assert_eq!(
+            parse_path_arg(OsString::from("file:///home/user/my%20photo.jpg")),
+            PathBuf::from("/home/user/my photo.jpg")
+        );
+        assert_eq!(
+            parse_path_arg(OsString::from("file://localhost/tmp/poza%201.png")),
+            PathBuf::from("/tmp/poza 1.png")
+        );
+        assert_eq!(
+            parse_path_arg(OsString::from("file:///tmp/poz%C4%83.webp")),
+            PathBuf::from("/tmp/poză.webp")
+        );
     }
 }

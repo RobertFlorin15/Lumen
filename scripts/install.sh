@@ -54,7 +54,14 @@ ICON_SYMBOLIC_DIR="${PREFIX}/share/icons/hicolor/symbolic/apps"
 install -d "$BIN_DIR" "$APPS_DIR" "$META_DIR" "$ICON_SCALABLE_DIR" "$ICON_SYMBOLIC_DIR"
 
 install -m 0755 "$BIN_SRC" "${BIN_DIR}/lumen"
-install -m 0644 "${REPO_ROOT}/assets/io.github.lumen.Lumen.desktop" "${APPS_DIR}/io.github.lumen.Lumen.desktop"
+EXEC_PATH="${BIN_DIR}/lumen"
+if [[ "$EXEC_PATH" == *" "* ]]; then
+    EXEC_LINE="Exec=\"${EXEC_PATH}\" %F"
+else
+    EXEC_LINE="Exec=${EXEC_PATH} %F"
+fi
+sed "s|^Exec=lumen .*|${EXEC_LINE}|" "${REPO_ROOT}/assets/io.github.lumen.Lumen.desktop" > "${APPS_DIR}/io.github.lumen.Lumen.desktop"
+chmod 0644 "${APPS_DIR}/io.github.lumen.Lumen.desktop"
 install -m 0644 "${REPO_ROOT}/assets/io.github.lumen.Lumen.metainfo.xml" "${META_DIR}/io.github.lumen.Lumen.metainfo.xml"
 install -m 0644 "${REPO_ROOT}/assets/icons/io.github.lumen.Lumen.svg" "${ICON_SCALABLE_DIR}/io.github.lumen.Lumen.svg"
 install -m 0644 "${REPO_ROOT}/assets/icons/io.github.lumen.Lumen-symbolic.svg" "${ICON_SYMBOLIC_DIR}/io.github.lumen.Lumen-symbolic.svg"
