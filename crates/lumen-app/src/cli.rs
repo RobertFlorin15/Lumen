@@ -58,8 +58,9 @@ fn parse_path_arg(raw: OsString) -> PathBuf {
 
 #[derive(Debug, Default)]
 pub struct CliArgs {
-    pub target: Option<PathBuf>,
+    pub targets: Vec<PathBuf>,
     pub theme: Option<ThemeKind>,
+    pub start_compare: bool,
     pub bench_exit_after_first_frame: bool,
     pub bench_decode: Option<PathBuf>,
     pub bench_scrub: Option<PathBuf>,
@@ -94,6 +95,9 @@ impl CliArgs {
                         )
                     })?);
                 }
+                Long("compare") => {
+                    args.start_compare = true;
+                }
                 Long("bench-exit-after-first-frame") => {
                     args.bench_exit_after_first_frame = true;
                 }
@@ -106,9 +110,7 @@ impl CliArgs {
                     args.bench_scrub = Some(PathBuf::from(val));
                 }
                 Value(val) => {
-                    if args.target.is_none() {
-                        args.target = Some(parse_path_arg(val));
-                    }
+                    args.targets.push(parse_path_arg(val));
                 }
                 other => {
                     return Err(format!("unexpected argument: {other:?}"));
@@ -124,13 +126,14 @@ impl CliArgs {
 Lumen — ultra-fast GPU-accelerated Linux image viewer
 
 USAGE:
-    lumen [OPTIONS] [PATH]
+    lumen [OPTIONS] [PATH...]
 
 ARGS:
-    [PATH]                          Image file or directory to open
+    [PATH...]                       One or more image files, or a directory to open
 
 OPTIONS:
     --theme <THEME>                 carbon-dark | slate-dark | pure-light | paper-light
+    --compare                       Open immediately in Compare Mode when 2+ images are available
     --bench-exit-after-first-frame  Print startup latency (ms) after first frame and exit
     --bench-decode <PATH>           Headless decode + Tier-1 viewport benchmark (5 runs)
     --bench-scrub <DIR>             Headless arrow-key scrub + cache hit benchmark
@@ -162,5 +165,17 @@ mod tests {
             parse_path_arg(OsString::from("file:///tmp/poz%C4%83.webp")),
             PathBuf::from("/tmp/poză.webp")
         );
+    }
+
+    #[test]
+    fn multi_target_cli_args_accumulate_in_order() {
+        let mut args = CliArgs::default();
+        args.targets.push(parse_path_arg(OsString::from("file:///tmp/one.jpg")));
+        args.targets.push(parse_path_arg(OsString::from("/tmp/two.png")));
+        args.start_compare = true;
+        assert_eq!(args.targets.len(), 2);
+        assert_eq!(args.targets[0], PathBuf::from("/tmp/one.jpg"));
+        assert_eq!(args.targets[1], PathBuf::from("/tmp/two.png"));
+        assert!(args.start_compare);
     }
 }

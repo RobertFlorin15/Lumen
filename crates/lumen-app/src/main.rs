@@ -16,7 +16,7 @@ use lumen_core::{
     LruImageCache, PrefetchPlanner, SortOrder,
 };
 use lumen_decode::LumenDecoder;
-use lumen_interop::{LinuxFolderSource, load_theme_slug};
+use lumen_interop::{LinuxFolderSource, load_config, load_theme_slug};
 use lumen_ui::{BackendEvent, LumenViewer, ThemeKind, UiCommand};
 
 use crate::cli::CliArgs;
@@ -310,9 +310,17 @@ fn main() {
     #[cfg(target_os = "linux")]
     configure_gpu_fast_path();
 
+    let config = load_config();
     let cli_theme_locked = args.theme.is_some();
     let initial_theme = args
         .theme
+        .or_else(|| {
+            if config.theme_mode.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                ThemeKind::from_slug(&config.theme_mode)
+            }
+        })
         .or_else(|| load_theme_slug().and_then(|s| ThemeKind::from_slug(&s)))
         .unwrap_or(ThemeKind::CarbonDark);
 
@@ -320,9 +328,17 @@ fn main() {
     let (event_tx, event_rx) = flume::unbounded::<BackendEvent>();
 
     // Fire P0 decode IMMEDIATELY before initializing GPUI/Wayland/wgpu!
-    let _orchestrator = Orchestrator::start(args.target, (1280, 800), event_tx, cmd_rx);
+    let _orchestrator = Orchestrator::start(
+        args.targets,
+        config.clone(),
+        (1280, 800),
+        event_tx,
+        cmd_tx.clone(),
+        cmd_rx,
+    );
 
     let bench_exit = args.bench_exit_after_first_frame;
+    let start_compare = args.start_compare;
 
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -356,8 +372,16 @@ fn main() {
                         window.remove_window();
                     }) as Box<dyn FnOnce(&mut gpui::Window, &mut App) + 'static>
                 });
+                let config_win = config.clone();
                 cx.new(|cx| {
-                    let mut v = LumenViewer::new(cmd_tx_win, initial_theme, on_first_frame, cx);
+                    let mut v = LumenViewer::new(
+                        cmd_tx_win,
+                        initial_theme,
+                        config_win,
+                        start_compare,
+                        on_first_frame,
+                        cx,
+                    );
                     v.set_cli_theme_locked(cli_theme_locked);
                     while let Ok(event) = event_rx_init.try_recv() {
                         v.handle_backend_event(event, window, cx);

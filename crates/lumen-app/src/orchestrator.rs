@@ -8,12 +8,15 @@ use std::thread;
 use flume::{Receiver, Sender};
 use lumen_core::{
     ClipboardPayload, CropRect, DecodeRequest, DesktopInterop, ExportFormat, ExportRequest,
-    FolderEntry, FolderEvent, FolderSource, GenerationTracker, ImageCache, ImageDecoder, ImageKey,
-    LruImageCache, LumenError, PixelSamplePatch, PrefetchPlanner, PrintOutcome, RawDecodeMode,
-    SortOrder, ThumbnailSize, TileCoord, TransformState, WatchHandle,
+    FolderEntry, FolderEvent, FolderSource, GenerationTracker, ImageCache, ImageDecoder,
+    ImageFormat, ImageKey, LruImageCache, LumenConfig, LumenError, PixelSamplePatch,
+    PrefetchPlanner, PrintOutcome, RawDecodeMode, SortOrder, ThumbnailSize, TileCoord,
+    TransformState, WallpaperOutcome, WatchHandle,
 };
 use lumen_decode::{LumenDecoder, render_scaled_animation_frames};
-use lumen_interop::{LinuxDesktopInterop, LinuxFolderSource, save_theme_slug};
+use lumen_interop::{
+    LinuxDesktopInterop, LinuxFolderSource, save_config, save_theme_slug, sort_entries,
+};
 use lumen_ui::{BackendEvent, UiCommand};
 use parking_lot::{Condvar, Mutex};
 
@@ -834,12 +837,15 @@ pub struct Orchestrator {
 
 impl Orchestrator {
     pub fn start(
-        initial_target: Option<PathBuf>,
+        initial_targets: Vec<PathBuf>,
+        config: LumenConfig,
         initial_viewport_px: (u32, u32),
         event_tx: Sender<BackendEvent>,
+        cmd_tx: Sender<UiCommand>,
         cmd_rx: Receiver<UiCommand>,
     ) -> Self {
-        let cache = Arc::new(LruImageCache::with_default_budget());
+        let ram_budget = config.ram_budget_mib.clamp(64, 4096) * 1024 * 1024;
+        let cache = Arc::new(LruImageCache::new(ram_budget));
         let generations = Arc::new(GenerationTracker::new());
         let initial_nav = generations.next_nav();
         let pool = Arc::new(DecodePool::start(
@@ -848,7 +854,7 @@ impl Orchestrator {
             event_tx.clone(),
         ));
 
-        let (target_dir, initial_file) = split_target_path(initial_target);
+        let (target_dir, initial_file, explicit_files) = split_target_paths(initial_targets);
 
         // Cold-start optimization: kick off P0 decode IMMEDIATELY before scanning folder or creating UI!
         if let Some(ref file) = initial_file {
@@ -873,12 +879,15 @@ impl Orchestrator {
                 run_coordinator(
                     target_dir,
                     initial_file,
+                    explicit_files,
+                    config.sort_order,
                     initial_viewport_px,
                     initial_nav,
                     pool_for_coord,
                     cache,
                     gen_for_coord,
                     event_tx,
+                    cmd_tx,
                     cmd_rx,
                 );
             })
@@ -908,6 +917,52 @@ fn split_target_path(target: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBu
     }
 }
 
+fn split_target_paths(
+    targets: Vec<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>, Option<Vec<PathBuf>>) {
+    if targets.len() >= 2 {
+        let resolved: Vec<PathBuf> = targets
+            .into_iter()
+            .map(|p| fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+        let first = resolved.first().cloned();
+        (None, first, Some(resolved))
+    } else {
+        let (dir, file) = split_target_path(targets.into_iter().next());
+        (dir, file, None)
+    }
+}
+
+fn build_explicit_entries(paths: &[PathBuf]) -> Vec<FolderEntry> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        let Ok(meta) = fs::metadata(&resolved) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(ext) = resolved.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !ImageFormat::is_supported_extension(ext) {
+            continue;
+        }
+        let file_name = resolved
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        out.push(FolderEntry {
+            path: resolved,
+            file_name,
+            modified: meta.modified().ok(),
+            byte_len: meta.len(),
+        });
+    }
+    out
+}
+
 enum CoordMsg {
     Ui(UiCommand),
     FsChanged,
@@ -917,12 +972,15 @@ enum CoordMsg {
 fn run_coordinator(
     mut target_dir: Option<PathBuf>,
     initial_file: Option<PathBuf>,
+    mut explicit_files: Option<Vec<PathBuf>>,
+    mut current_sort: SortOrder,
     initial_viewport_px: (u32, u32),
     initial_nav: u64,
     pool: Arc<DecodePool>,
     cache: Arc<LruImageCache>,
     generations: Arc<GenerationTracker>,
     event_tx: Sender<BackendEvent>,
+    cmd_tx: Sender<UiCommand>,
     cmd_rx: Receiver<UiCommand>,
 ) {
     let folder_source = LinuxFolderSource::new();
@@ -941,6 +999,7 @@ fn run_coordinator(
 
     let bind_directory = |dir: &Path,
                           focus_file: Option<&Path>,
+                          sort: SortOrder,
                           nav_gen: u64,
                           submit_first: bool,
                           dir_hint: i32,
@@ -948,7 +1007,7 @@ fn run_coordinator(
                           entries: &mut Vec<FolderEntry>,
                           active_index: &mut Option<usize>,
                           watch_handle: &mut Option<WatchHandle>| {
-        if let Ok(list) = folder_source.list_directory(dir, SortOrder::NaturalNameAsc) {
+        if let Ok(list) = folder_source.list_directory(dir, sort) {
             *active_index = match focus_file {
                 Some(f) => list.iter().position(|e| e.path == f),
                 None => (!list.is_empty()).then_some(0),
@@ -988,6 +1047,42 @@ fn run_coordinator(
             .ok();
     };
 
+    let bind_explicit = |paths: &[PathBuf],
+                         nav_gen: u64,
+                         submit_first: bool,
+                         dir_hint: i32,
+                         vp: (u32, u32),
+                         entries: &mut Vec<FolderEntry>,
+                         active_index: &mut Option<usize>,
+                         watch_handle: &mut Option<WatchHandle>| {
+        *watch_handle = None;
+        let list = build_explicit_entries(paths);
+        *active_index = (!list.is_empty()).then_some(0);
+        *entries = list;
+        let _ = event_tx.send(BackendEvent::FolderLoaded {
+            entries: entries.clone(),
+            active_index: *active_index,
+        });
+        if submit_first
+            && let Some(idx) = *active_index
+            && let Some(entry) = entries.get(idx)
+        {
+            pool.submit(
+                JobPriority::P0Critical,
+                DecodeTask::LoadActive {
+                    key: entry.image_key(),
+                    nav_gen,
+                    viewport_px: vp,
+                    transform: TransformState::default(),
+                    high_quality: true,
+                },
+            );
+        }
+        if let Some(idx) = *active_index {
+            schedule_prefetch(&pool, entries, idx, nav_gen, dir_hint, vp);
+        }
+    };
+
     let subscribe_portal = |portal_handle: &mut Option<WatchHandle>| {
         if portal_handle.is_none() {
             let portal_tx = event_tx.clone();
@@ -1006,6 +1101,8 @@ fn run_coordinator(
                           watch_handle: &mut Option<WatchHandle>,
                           dir: Option<&Path>,
                           focus_file: Option<&Path>,
+                          explicit: Option<&[PathBuf]>,
+                          sort: SortOrder,
                           dir_hint: i32,
                           vp: (u32, u32)| {
         if *deferred_started {
@@ -1013,10 +1110,22 @@ fn run_coordinator(
         }
         *deferred_started = true;
         subscribe_portal(portal_handle);
-        if let Some(dir) = dir {
+        if let Some(paths) = explicit {
+            bind_explicit(
+                paths,
+                initial_nav,
+                focus_file.is_none(),
+                dir_hint,
+                vp,
+                entries,
+                active_index,
+                watch_handle,
+            );
+        } else if let Some(dir) = dir {
             bind_directory(
                 dir,
                 focus_file,
+                sort,
                 initial_nav,
                 focus_file.is_none(),
                 dir_hint,
@@ -1039,6 +1148,8 @@ fn run_coordinator(
             &mut _watch_handle,
             target_dir.as_deref(),
             initial_file.as_deref(),
+            explicit_files.as_deref(),
+            current_sort,
             last_dir,
             active_viewport,
         );
@@ -1064,6 +1175,8 @@ fn run_coordinator(
                     &mut _watch_handle,
                     target_dir.as_deref(),
                     initial_file.as_deref(),
+                    explicit_files.as_deref(),
+                    current_sort,
                     last_dir,
                     active_viewport,
                 );
@@ -1073,6 +1186,7 @@ fn run_coordinator(
                     deferred_started = true;
                     subscribe_portal(&mut _portal_handle);
                 }
+                explicit_files = None;
                 let (new_dir, new_file) = split_target_path(Some(path));
                 target_dir = new_dir.clone();
                 compare_key = None;
@@ -1095,6 +1209,7 @@ fn run_coordinator(
                     bind_directory(
                         dir,
                         new_file.as_deref(),
+                        current_sort,
                         new_gen,
                         new_file.is_none(),
                         last_dir,
@@ -1103,6 +1218,202 @@ fn run_coordinator(
                         &mut active_index,
                         &mut _watch_handle,
                     );
+                }
+            }
+            CoordMsg::Ui(UiCommand::OpenPaths(paths)) => {
+                if paths.is_empty() {
+                    continue;
+                }
+                if paths.len() == 1 {
+                    let _ = cmd_tx.send(UiCommand::OpenPath(paths[0].clone()));
+                    continue;
+                }
+                if !deferred_started {
+                    deferred_started = true;
+                    subscribe_portal(&mut _portal_handle);
+                }
+                target_dir = None;
+                explicit_files = Some(paths.clone());
+                compare_key = None;
+                let new_gen = generations.next_nav();
+                bind_explicit(
+                    &paths,
+                    new_gen,
+                    true,
+                    last_dir,
+                    active_viewport,
+                    &mut entries,
+                    &mut active_index,
+                    &mut _watch_handle,
+                );
+            }
+            CoordMsg::Ui(UiCommand::OpenFileDialog { initial_dir }) => {
+                let cmd_tx_c = cmd_tx.clone();
+                let event_tx_c = event_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("lumen-chooser".into())
+                    .spawn(move || {
+                        let interop = LinuxDesktopInterop::new();
+                        match interop.open_file_dialog("Open Images", initial_dir.as_deref()) {
+                            Ok(paths) if !paths.is_empty() => {
+                                let _ = cmd_tx_c.send(UiCommand::OpenPaths(paths));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                let _ = event_tx_c
+                                    .send(BackendEvent::ToastError(format!("Open failed: {e}")));
+                            }
+                        }
+                    });
+            }
+            CoordMsg::Ui(UiCommand::SaveImageAs {
+                key,
+                format,
+                quality,
+                crop,
+                transform,
+            }) => {
+                let cache = Arc::clone(&cache);
+                let event_tx_c = event_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("lumen-save-as".into())
+                    .spawn(move || {
+                        let interop = LinuxDesktopInterop::new();
+                        let suggested = key
+                            .path
+                            .file_stem()
+                            .map(|s| format!("{}-edited.{}", s.to_string_lossy(), format.extension()))
+                            .unwrap_or_else(|| format!("image.{}", format.extension()));
+                        let initial_dir = key.path.parent();
+                        let dest = match interop.save_file_dialog(
+                            "Save Image As",
+                            &suggested,
+                            initial_dir,
+                        ) {
+                            Ok(Some(p)) => p,
+                            Ok(None) => return,
+                            Err(e) => {
+                                let _ = event_tx_c
+                                    .send(BackendEvent::ToastError(format!("Save failed: {e}")));
+                                return;
+                            }
+                        };
+                        let out_fmt = ExportFormat::from_path(&dest).unwrap_or(format);
+                        let decoder = LumenDecoder::new();
+                        let asset = if let Some(cached) = cache.get(&key) {
+                            cached
+                        } else {
+                            let cancel = GenerationTracker::never_cancelled();
+                            let req = DecodeRequest {
+                                key: key.clone(),
+                                target_viewport_px: None,
+                                raw_mode: RawDecodeMode::FullDemosaic,
+                                apply_icc_to_srgb: true,
+                                apply_exif_orientation: true,
+                            };
+                            match decoder.decode(&req, &cancel) {
+                                Ok(d) => Arc::new(d),
+                                Err(e) => {
+                                    let _ = event_tx_c.send(BackendEvent::ToastError(format!(
+                                        "Save failed: {e}"
+                                    )));
+                                    return;
+                                }
+                            }
+                        };
+                        let req = ExportRequest {
+                            output_path: dest.clone(),
+                            format: out_fmt,
+                            quality,
+                            crop,
+                            transform,
+                        };
+                        match decoder.export_crop(asset.source.as_ref(), &req) {
+                            Ok(()) => {
+                                cache.refresh_usage(&key);
+                                let _ = event_tx_c
+                                    .send(BackendEvent::ExportCompleted { output_path: dest });
+                            }
+                            Err(e) => {
+                                let _ = event_tx_c
+                                    .send(BackendEvent::ToastError(format!("Save failed: {e}")));
+                            }
+                        }
+                    });
+            }
+            CoordMsg::Ui(UiCommand::SetAsWallpaper { path }) => {
+                let event_tx_c = event_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("lumen-wallpaper".into())
+                    .spawn(move || {
+                        let interop = LinuxDesktopInterop::new();
+                        match interop.set_wallpaper(&path) {
+                            Ok(WallpaperOutcome::Set) => {
+                                let _ = event_tx_c
+                                    .send(BackendEvent::ToastInfo("Wallpaper updated".into()));
+                            }
+                            Ok(WallpaperOutcome::Cancelled) => {}
+                            Err(e) => {
+                                let _ = event_tx_c.send(BackendEvent::ToastError(format!(
+                                    "Wallpaper failed: {e}"
+                                )));
+                            }
+                        }
+                    });
+            }
+            CoordMsg::Ui(UiCommand::SetSortOrder(order)) => {
+                current_sort = order;
+                if !entries.is_empty() {
+                    let prev_path = active_index
+                        .and_then(|i| entries.get(i))
+                        .map(|e| e.path.clone());
+                    sort_entries(&mut entries, order);
+                    active_index = prev_path
+                        .as_ref()
+                        .and_then(|p| entries.iter().position(|e| &e.path == p))
+                        .or(Some(0));
+                    let _ = event_tx.send(BackendEvent::FolderUpdated {
+                        entries: entries.clone(),
+                        active_index,
+                    });
+                    if let Some(idx) = active_index {
+                        schedule_prefetch(
+                            &pool,
+                            &entries,
+                            idx,
+                            generations.current_nav(),
+                            last_dir,
+                            active_viewport,
+                        );
+                    }
+                }
+                let _ = event_tx.send(BackendEvent::SortOrderApplied(order));
+            }
+            CoordMsg::Ui(UiCommand::RequestOpenWithApps { path, format }) => {
+                let event_tx_c = event_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("lumen-open-with".into())
+                    .spawn(move || {
+                        let interop = LinuxDesktopInterop::new();
+                        let apps = interop.list_open_with_apps(format);
+                        let _ = event_tx_c.send(BackendEvent::OpenWithAppsReady { path, apps });
+                    });
+            }
+            CoordMsg::Ui(UiCommand::LaunchOpenWithApp { name, exec, path }) => {
+                match interop.launch_with_app(&exec, &path) {
+                    Ok(()) => {
+                        let _ = event_tx
+                            .send(BackendEvent::ToastInfo(format!("Opened in {name}")));
+                    }
+                    Err(e) => {
+                        let _ = event_tx.send(BackendEvent::ToastError(e.to_string()));
+                    }
+                }
+            }
+            CoordMsg::Ui(UiCommand::ConfigChanged(cfg)) => {
+                save_config(&cfg);
+                if !cfg.theme_mode.eq_ignore_ascii_case("auto") {
+                    save_theme_slug(&cfg.theme_mode);
                 }
             }
             CoordMsg::Ui(UiCommand::Navigate {
@@ -1119,6 +1430,8 @@ fn run_coordinator(
                     &mut _watch_handle,
                     target_dir.as_deref(),
                     initial_file.as_deref(),
+                    explicit_files.as_deref(),
+                    current_sort,
                     last_dir,
                     active_viewport,
                 );
@@ -1244,6 +1557,8 @@ fn run_coordinator(
                     &mut _watch_handle,
                     target_dir.as_deref(),
                     initial_file.as_deref(),
+                    explicit_files.as_deref(),
+                    current_sort,
                     last_dir,
                     active_viewport,
                 );
@@ -1394,6 +1709,8 @@ fn run_coordinator(
                     &mut _watch_handle,
                     target_dir.as_deref(),
                     initial_file.as_deref(),
+                    explicit_files.as_deref(),
+                    current_sort,
                     last_dir,
                     active_viewport,
                 );
@@ -1406,9 +1723,20 @@ fn run_coordinator(
                         cache.invalidate(&key_for_path(&path));
                         let _ = event_tx.send(BackendEvent::Trashed { receipt, filename });
 
-                        if let Some(ref dir) = target_dir
-                            && let Ok(list) =
-                                folder_source.list_directory(dir, SortOrder::NaturalNameAsc)
+                        if let Some(ref mut exp) = explicit_files {
+                            exp.retain(|p| p != &path);
+                            entries.retain(|e| e.path != path);
+                            active_index = if entries.is_empty() {
+                                None
+                            } else {
+                                Some(active_index.unwrap_or(0).min(entries.len() - 1))
+                            };
+                            let _ = event_tx.send(BackendEvent::FolderUpdated {
+                                entries: entries.clone(),
+                                active_index,
+                            });
+                        } else if let Some(ref dir) = target_dir
+                            && let Ok(list) = folder_source.list_directory(dir, current_sort)
                         {
                             let next_idx = if list.is_empty() {
                                 None
@@ -1421,29 +1749,29 @@ fn run_coordinator(
                                 entries: entries.clone(),
                                 active_index,
                             });
-                            if let Some(idx) = active_index
-                                && let Some(entry) = entries.get(idx)
-                            {
-                                let new_gen = generations.next_nav();
-                                pool.submit(
-                                    JobPriority::P0Critical,
-                                    DecodeTask::LoadActive {
-                                        key: entry.image_key(),
-                                        nav_gen: new_gen,
-                                        viewport_px: active_viewport,
-                                        transform: TransformState::default(),
-                                        high_quality: true,
-                                    },
-                                );
-                                schedule_prefetch(
-                                    &pool,
-                                    &entries,
-                                    idx,
-                                    new_gen,
-                                    last_dir,
-                                    active_viewport,
-                                );
-                            }
+                        }
+                        if let Some(idx) = active_index
+                            && let Some(entry) = entries.get(idx)
+                        {
+                            let new_gen = generations.next_nav();
+                            pool.submit(
+                                JobPriority::P0Critical,
+                                DecodeTask::LoadActive {
+                                    key: entry.image_key(),
+                                    nav_gen: new_gen,
+                                    viewport_px: active_viewport,
+                                    transform: TransformState::default(),
+                                    high_quality: true,
+                                },
+                            );
+                            schedule_prefetch(
+                                &pool,
+                                &entries,
+                                idx,
+                                new_gen,
+                                last_dir,
+                                active_viewport,
+                            );
                         }
                     }
                     Err(e) => {
@@ -1457,9 +1785,20 @@ fn run_coordinator(
                         let _ = event_tx.send(BackendEvent::Restored {
                             path: restored_path.clone(),
                         });
-                        if let Some(ref dir) = target_dir
-                            && let Ok(list) =
-                                folder_source.list_directory(dir, SortOrder::NaturalNameAsc)
+                        if let Some(ref mut exp) = explicit_files {
+                            if !exp.contains(&restored_path) {
+                                exp.push(restored_path.clone());
+                            }
+                            let mut list = build_explicit_entries(exp);
+                            sort_entries(&mut list, current_sort);
+                            active_index = list.iter().position(|e| e.path == restored_path);
+                            entries = list;
+                            let _ = event_tx.send(BackendEvent::FolderUpdated {
+                                entries: entries.clone(),
+                                active_index,
+                            });
+                        } else if let Some(ref dir) = target_dir
+                            && let Ok(list) = folder_source.list_directory(dir, current_sort)
                         {
                             active_index = list.iter().position(|e| e.path == restored_path);
                             entries = list;
@@ -1467,21 +1806,21 @@ fn run_coordinator(
                                 entries: entries.clone(),
                                 active_index,
                             });
-                            if let Some(idx) = active_index
-                                && let Some(entry) = entries.get(idx)
-                            {
-                                let new_gen = generations.next_nav();
-                                pool.submit(
-                                    JobPriority::P0Critical,
-                                    DecodeTask::LoadActive {
-                                        key: entry.image_key(),
-                                        nav_gen: new_gen,
-                                        viewport_px: active_viewport,
-                                        transform: TransformState::default(),
-                                        high_quality: true,
-                                    },
-                                );
-                            }
+                        }
+                        if let Some(idx) = active_index
+                            && let Some(entry) = entries.get(idx)
+                        {
+                            let new_gen = generations.next_nav();
+                            pool.submit(
+                                JobPriority::P0Critical,
+                                DecodeTask::LoadActive {
+                                    key: entry.image_key(),
+                                    nav_gen: new_gen,
+                                    viewport_px: active_viewport,
+                                    transform: TransformState::default(),
+                                    high_quality: true,
+                                },
+                            );
                         }
                     }
                     Err(e) => {
@@ -1499,7 +1838,7 @@ fn run_coordinator(
                 let prev_path = active_index
                     .and_then(|i| entries.get(i))
                     .map(|e| e.path.clone());
-                if let Ok(list) = folder_source.list_directory(dir, SortOrder::NaturalNameAsc) {
+                if let Ok(list) = folder_source.list_directory(dir, current_sort) {
                     let new_active = prev_path
                         .as_ref()
                         .and_then(|p| list.iter().position(|e| &e.path == p))
