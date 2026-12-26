@@ -254,8 +254,8 @@ pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
-    /// Exactly `width * height * 4` bytes; `Arc<[u8]>` enables zero-copy sharing.
-    pub pixels: Arc<[u8]>,
+    /// Exactly `width * height * 4` bytes; `Arc<Vec<u8>>` enables zero-copy sharing and move-out.
+    pub pixels: Arc<Vec<u8>>,
     /// Playback duration for animated images (GIF / APNG / WebP).
     pub delay: Option<Duration>,
 }

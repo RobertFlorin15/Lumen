@@ -108,6 +108,36 @@ impl LruImageCache {
         inner.evict_ephemeral_unpinned();
         inner.evict_over_budget();
     }
+
+    /// Recomputes cached byte accounting for `key` when a lazy source grows in memory.
+    pub fn refresh_usage(&self, key: &ImageKey) {
+        let mut inner = self.inner.lock();
+        let Some(new_bytes) = inner
+            .entries
+            .get(key)
+            .map(|e| e.asset.source.estimated_bytes())
+        else {
+            return;
+        };
+        let budget = inner.budget_bytes;
+        let old_bytes = if let Some(entry) = inner.entries.get_mut(key) {
+            if entry.bytes == new_bytes {
+                return;
+            }
+            let prev = entry.bytes;
+            entry.bytes = new_bytes;
+            entry.ephemeral = new_bytes > budget / 2;
+            prev
+        } else {
+            return;
+        };
+        inner.used_bytes = inner
+            .used_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        inner.evict_ephemeral_unpinned();
+        inner.evict_over_budget();
+    }
 }
 
 impl ImageCache for LruImageCache {
@@ -271,5 +301,67 @@ mod tests {
         cache.unpin(&big_k);
         assert!(cache.get(&big_k).is_none());
         assert_eq!(cache.stats().used_bytes, 0);
+    }
+
+    #[test]
+    fn refresh_usage_accounts_for_lazy_source_growth() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct GrowingSource(Arc<AtomicUsize>);
+        impl TileSource for GrowingSource {
+            fn native_size(&self) -> (u32, u32) {
+                (1, 1)
+            }
+            fn render_viewport_frame(
+                &self,
+                _w: u32,
+                _h: u32,
+                _t: TransformState,
+                _hq: bool,
+            ) -> Result<DecodedFrame, LumenError> {
+                Err(LumenError::Decode("dummy".into()))
+            }
+            fn render_tile(&self, _coord: TileCoord) -> Result<DecodedFrame, LumenError> {
+                Err(LumenError::Decode("dummy".into()))
+            }
+            fn sample_region(&self, _x: u32, _y: u32, _w: u32, _h: u32) -> Option<Vec<[u8; 4]>> {
+                None
+            }
+            fn estimated_bytes(&self) -> usize {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let cache = LruImageCache::new(100);
+        let (k1, a1) = make_asset("old.jpg", 45);
+        cache.insert(k1.clone(), a1);
+
+        let size_k2 = Arc::new(AtomicUsize::new(20));
+        let k2 = ImageKey::from_path_only(PathBuf::from("lazy.jpg"));
+        let a2 = Arc::new(DecodedAsset {
+            key: k2.clone(),
+            info: ProbeInfo {
+                format: ImageFormat::Jpeg,
+                native_width: 1,
+                native_height: 1,
+                orientation: ExifOrientation::Normal,
+                has_alpha: false,
+                is_animated: false,
+                color_space: ColorSpaceInfo::SRgb,
+                is_raw_preview_available: false,
+            },
+            source: Arc::new(GrowingSource(Arc::clone(&size_k2))),
+            initial_frame: None,
+        });
+        cache.pin(&k2);
+        cache.insert(k2.clone(), a2);
+        assert_eq!(cache.stats().used_bytes, 65);
+
+        // Lazy upgrade grows k2 beyond budget when combined with k1 (45 + 75 = 120 > 100).
+        size_k2.store(75, Ordering::Relaxed);
+        cache.refresh_usage(&k2);
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&k2).is_some());
+        assert_eq!(cache.stats().used_bytes, 75);
     }
 }
