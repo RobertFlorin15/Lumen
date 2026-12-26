@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -113,6 +113,38 @@ impl ImageFormat {
             Self::Qoi => "QOI",
             Self::Tga => "TGA",
             Self::Other => "Image",
+        }
+    }
+
+    /// Returns the primary MIME type(s) associated with this image format.
+    pub fn mime_types(self) -> &'static [&'static str] {
+        match self {
+            Self::Jpeg => &["image/jpeg"],
+            Self::Png => &["image/png", "image/apng"],
+            Self::WebP => &["image/webp"],
+            Self::Gif => &["image/gif"],
+            Self::Svg => &["image/svg+xml", "image/svg+xml-compressed"],
+            Self::Jxl => &["image/jxl"],
+            Self::Avif => &["image/avif"],
+            Self::Heif => &["image/heic", "image/heif"],
+            Self::Raw => &[
+                "image/x-canon-cr2",
+                "image/x-canon-cr3",
+                "image/x-nikon-nef",
+                "image/x-sony-arw",
+                "image/x-adobe-dng",
+                "image/x-olympus-orf",
+                "image/x-fuji-raf",
+                "image/x-panasonic-rw2",
+                "image/x-pentax-pef",
+                "image/x-samsung-srw",
+            ],
+            Self::Tiff => &["image/tiff"],
+            Self::Bmp => &["image/bmp", "image/x-ms-bmp"],
+            Self::Ico => &["image/vnd.microsoft.icon", "image/x-icon"],
+            Self::Qoi => &["image/qoi"],
+            Self::Tga => &["image/x-tga"],
+            Self::Other => &["image/*"],
         }
     }
 }
@@ -418,6 +450,27 @@ pub enum ExportFormat {
     WebP,
 }
 
+impl ExportFormat {
+    /// Infers export format from a destination file path's extension.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?;
+        match ext.to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" | "jpe" => Some(Self::Jpeg),
+            "webp" => Some(Self::WebP),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::WebP => "webp",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropRect {
     pub x: u32,
@@ -463,6 +516,169 @@ pub enum SortOrder {
     ModifiedAsc,
     SizeDesc,
     SizeAsc,
+}
+
+impl SortOrder {
+    pub const ALL: [SortOrder; 6] = [
+        Self::NaturalNameAsc,
+        Self::NaturalNameDesc,
+        Self::ModifiedDesc,
+        Self::ModifiedAsc,
+        Self::SizeDesc,
+        Self::SizeAsc,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::NaturalNameAsc => Self::NaturalNameDesc,
+            Self::NaturalNameDesc => Self::ModifiedDesc,
+            Self::ModifiedDesc => Self::ModifiedAsc,
+            Self::ModifiedAsc => Self::SizeDesc,
+            Self::SizeDesc => Self::SizeAsc,
+            Self::SizeAsc => Self::NaturalNameAsc,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NaturalNameAsc => "Name A→Z",
+            Self::NaturalNameDesc => "Name Z→A",
+            Self::ModifiedDesc => "Newest",
+            Self::ModifiedAsc => "Oldest",
+            Self::SizeDesc => "Largest",
+            Self::SizeAsc => "Smallest",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::NaturalNameAsc => "name-asc",
+            Self::NaturalNameDesc => "name-desc",
+            Self::ModifiedDesc => "modified-desc",
+            Self::ModifiedAsc => "modified-asc",
+            Self::SizeDesc => "size-desc",
+            Self::SizeAsc => "size-asc",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "name-asc" | "name_asc" | "natural-name-asc" => Some(Self::NaturalNameAsc),
+            "name-desc" | "name_desc" | "natural-name-desc" => Some(Self::NaturalNameDesc),
+            "modified-desc" | "modified_desc" | "newest" => Some(Self::ModifiedDesc),
+            "modified-asc" | "modified_asc" | "oldest" => Some(Self::ModifiedAsc),
+            "size-desc" | "size_desc" | "largest" => Some(Self::SizeDesc),
+            "size-asc" | "size_asc" | "smallest" => Some(Self::SizeAsc),
+            _ => None,
+        }
+    }
+}
+
+/// Transparency backdrop style rendered behind images with an alpha channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckerboardStyle {
+    #[default]
+    Default,
+    Subtle,
+    HighContrast,
+    Solid,
+}
+
+impl CheckerboardStyle {
+    pub const ALL: [CheckerboardStyle; 4] = [
+        Self::Default,
+        Self::Subtle,
+        Self::HighContrast,
+        Self::Solid,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Subtle,
+            Self::Subtle => Self::HighContrast,
+            Self::HighContrast => Self::Solid,
+            Self::Solid => Self::Default,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Checkerboard",
+            Self::Subtle => "Subtle",
+            Self::HighContrast => "High Contrast",
+            Self::Solid => "Solid",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Subtle => "subtle",
+            Self::HighContrast => "high-contrast",
+            Self::Solid => "solid",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "default" | "checkerboard" => Some(Self::Default),
+            "subtle" => Some(Self::Subtle),
+            "high-contrast" | "high_contrast" | "contrast" => Some(Self::HighContrast),
+            "solid" | "none" => Some(Self::Solid),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent user configuration loaded from `~/.config/lumen/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LumenConfig {
+    pub theme_mode: String,
+    pub sort_order: SortOrder,
+    pub show_filmstrip: bool,
+    pub slideshow_interval_secs: u32,
+    pub checkerboard_style: CheckerboardStyle,
+    pub ram_budget_mib: usize,
+    pub gpu_budget_mib: usize,
+}
+
+impl Default for LumenConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: "auto".to_string(),
+            sort_order: SortOrder::NaturalNameAsc,
+            show_filmstrip: false,
+            slideshow_interval_secs: 4,
+            checkerboard_style: CheckerboardStyle::Default,
+            ram_budget_mib: 384,
+            gpu_budget_mib: 128,
+        }
+    }
+}
+
+impl LumenConfig {
+    /// Clamps numeric fields into safe operational ranges.
+    pub fn clamp(&mut self) {
+        self.slideshow_interval_secs = self.slideshow_interval_secs.clamp(1, 60);
+        self.ram_budget_mib = self.ram_budget_mib.clamp(64, 4096);
+        self.gpu_budget_mib = self.gpu_budget_mib.clamp(32, 1024);
+    }
+}
+
+/// Outcome returned by the Freedesktop Wallpaper Portal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperOutcome {
+    Set,
+    Cancelled,
+}
+
+/// Installed desktop application capable of opening an image format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAppEntry {
+    pub desktop_id: String,
+    pub name: String,
+    pub generic_name: Option<String>,
+    pub exec: String,
 }
 
 #[derive(Debug, Clone)]
@@ -664,5 +880,45 @@ mod tests {
             center_rgba: [128, 128, 128, 255],
         };
         assert_eq!(gray.css_hsl(), "hsl(0, 0%, 50%)");
+    }
+
+    #[test]
+    fn sort_order_and_checkerboard_roundtrip_slugs_and_cycle() {
+        let mut s = SortOrder::NaturalNameAsc;
+        for _ in 0..SortOrder::ALL.len() {
+            assert_eq!(SortOrder::from_slug(s.slug()), Some(s));
+            assert!(!s.label().is_empty());
+            s = s.next();
+        }
+        assert_eq!(s, SortOrder::NaturalNameAsc);
+
+        let mut c = CheckerboardStyle::Default;
+        for _ in 0..CheckerboardStyle::ALL.len() {
+            assert_eq!(CheckerboardStyle::from_slug(c.slug()), Some(c));
+            assert!(!c.label().is_empty());
+            c = c.next();
+        }
+        assert_eq!(c, CheckerboardStyle::Default);
+    }
+
+    #[test]
+    fn export_format_infers_from_path_and_mime_types_present() {
+        assert_eq!(ExportFormat::from_path(Path::new("/tmp/a.png")), Some(ExportFormat::Png));
+        assert_eq!(ExportFormat::from_path(Path::new("/tmp/a.JPEG")), Some(ExportFormat::Jpeg));
+        assert_eq!(ExportFormat::from_path(Path::new("/tmp/a.webp")), Some(ExportFormat::WebP));
+        assert_eq!(ExportFormat::from_path(Path::new("/tmp/a.heic")), None);
+        assert!(ImageFormat::Heif.mime_types().contains(&"image/heic"));
+        assert!(ImageFormat::Jpeg.mime_types().contains(&"image/jpeg"));
+
+        let mut cfg = LumenConfig {
+            slideshow_interval_secs: 0,
+            ram_budget_mib: 16,
+            gpu_budget_mib: 8192,
+            ..LumenConfig::default()
+        };
+        cfg.clamp();
+        assert_eq!(cfg.slideshow_interval_secs, 1);
+        assert_eq!(cfg.ram_budget_mib, 64);
+        assert_eq!(cfg.gpu_budget_mib, 1024);
     }
 }

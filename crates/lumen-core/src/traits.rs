@@ -5,8 +5,9 @@ use crate::cancel::CancellationToken;
 use crate::error::LumenError;
 use crate::types::{
     CacheStats, ClipboardPayload, DecodeRequest, DecodedAsset, DecodedFrame, ExifMetadata,
-    ExportRequest, FolderEntry, FolderEvent, HistogramData, ImageKey, PortalAppearance,
-    PrintOutcome, ProbeInfo, SortOrder, ThumbnailSize, TileCoord, TransformState, TrashReceipt,
+    ExportRequest, ExternalAppEntry, FolderEntry, FolderEvent, HistogramData, ImageFormat,
+    ImageKey, PortalAppearance, PrintOutcome, ProbeInfo, SortOrder, ThumbnailSize, TileCoord,
+    TransformState, TrashReceipt, WallpaperOutcome,
 };
 
 /// Source of viewport-scaled Tier-1 frames, fixed 512×512 Tier-2 tiles, and exact pixel samples.
@@ -164,4 +165,23 @@ pub trait DesktopInterop: Send + Sync {
         width: u32,
         height: u32,
     ) -> Result<PrintOutcome, LumenError>;
+
+    fn open_file_dialog(
+        &self,
+        title: &str,
+        initial_dir: Option<&Path>,
+    ) -> Result<Vec<PathBuf>, LumenError>;
+
+    fn save_file_dialog(
+        &self,
+        title: &str,
+        suggested_name: &str,
+        initial_dir: Option<&Path>,
+    ) -> Result<Option<PathBuf>, LumenError>;
+
+    fn set_wallpaper(&self, path: &Path) -> Result<WallpaperOutcome, LumenError>;
+
+    fn list_open_with_apps(&self, format: ImageFormat) -> Vec<ExternalAppEntry>;
+
+    fn launch_with_app(&self, exec_line: &str, path: &Path) -> Result<(), LumenError>;
 }
