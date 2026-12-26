@@ -1,21 +1,24 @@
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use lumen_core::{
     ClipboardPayload, DecodedFrame, DesktopInterop, ImageKey, LumenError, PortalAppearance,
     ThumbnailSize, TrashReceipt, WatchHandle,
 };
 
+use crate::clipboard::LinuxClipboard;
 use crate::thumbnails::FreedesktopThumbnailCache;
 use crate::trash::XdgTrash;
 
 /// Native Linux / Ubuntu / GNOME implementation of `DesktopInterop`.
 ///
-/// Ships XDG Trash 1.0 + Undo and Freedesktop shared thumbnail caching.
-/// Phase 3–4 plug in Mutter-safe clipboard bridging and `org.freedesktop.portal.Settings` live sync.
+/// Ships XDG Trash 1.0 + Undo, Freedesktop shared thumbnail caching, adaptive Wayland/X11
+/// clipboard bridging, and FileManager1 reveal. Phase 4 plugs in live portal appearance sync.
 #[derive(Debug, Default, Clone)]
 pub struct LinuxDesktopInterop {
     trash: XdgTrash,
     thumbnails: FreedesktopThumbnailCache,
+    clipboard: LinuxClipboard,
 }
 
 impl LinuxDesktopInterop {
@@ -23,6 +26,7 @@ impl LinuxDesktopInterop {
         Self {
             trash: XdgTrash::new(),
             thumbnails: FreedesktopThumbnailCache::new(),
+            clipboard: LinuxClipboard::new(),
         }
     }
 }
@@ -60,15 +64,42 @@ impl DesktopInterop for LinuxDesktopInterop {
         Ok(WatchHandle::new(()))
     }
 
-    fn copy_to_clipboard(&self, _payload: ClipboardPayload) -> Result<(), LumenError> {
-        Err(LumenError::Interop(
-            "clipboard bridge is scheduled for Phase 3".into(),
-        ))
+    fn copy_to_clipboard(&self, payload: ClipboardPayload) -> Result<(), LumenError> {
+        self.clipboard.copy(payload)
     }
 
-    fn reveal_in_file_manager(&self, _path: &Path) -> Result<(), LumenError> {
-        Err(LumenError::Interop(
-            "reveal in file manager is scheduled for Phase 3".into(),
-        ))
+    fn reveal_in_file_manager(&self, path: &Path) -> Result<(), LumenError> {
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let uri = FreedesktopThumbnailCache::canonical_file_uri(&abs);
+        let arg_items = format!("['{uri}']");
+        let dbus_ok = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.FileManager1",
+                "--object-path",
+                "/org/freedesktop/FileManager1",
+                "--method",
+                "org.freedesktop.FileManager1.ShowItems",
+                &arg_items,
+                "",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if dbus_ok {
+            return Ok(());
+        }
+
+        let parent = abs.parent().unwrap_or(&abs);
+        Command::new("xdg-open")
+            .arg(parent)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| LumenError::Interop(format!("failed to open file manager: {e}")))?;
+        Ok(())
     }
 }
