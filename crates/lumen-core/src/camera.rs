@@ -389,6 +389,24 @@ impl ViewportCamera {
 
     /// Maps a viewport-local logical cursor position to an integer pixel coordinate in
     /// post-transform image space, returning `None` when outside the image bounds.
+    /// Maps a viewport-local logical cursor position to clamped floating-point image pixel coordinates.
+    pub fn cursor_to_image_pixel_unclamped(
+        &self,
+        cursor_logical: (f32, f32),
+        viewport_logical: (f32, f32),
+        scale_factor: f32,
+        native_size: (u32, u32),
+    ) -> (f32, f32) {
+        let (eff_w, eff_h) = self.effective_image_size(native_size);
+        let (ix, iy, dw, dh) = self.image_rect_logical(viewport_logical, scale_factor, native_size);
+        if dw <= 0.0 || dh <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let u = ((cursor_logical.0 - ix) / dw).clamp(0.0, 1.0);
+        let v = ((cursor_logical.1 - iy) / dh).clamp(0.0, 1.0);
+        (u * eff_w as f32, v * eff_h as f32)
+    }
+
     pub fn cursor_to_image_pixel(
         &self,
         cursor_logical: (f32, f32),

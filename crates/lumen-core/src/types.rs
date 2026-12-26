@@ -47,6 +47,8 @@ pub enum ImageFormat {
     Ico,
     Qoi,
     Tga,
+    Hdr,
+    Exr,
     Other,
 }
 
@@ -71,6 +73,8 @@ impl ImageFormat {
             "ico" | "cur" => Self::Ico,
             "qoi" => Self::Qoi,
             "tga" => Self::Tga,
+            "hdr" | "pic" => Self::Hdr,
+            "exr" => Self::Exr,
             _ => Self::Other,
         }
     }
@@ -93,6 +97,8 @@ impl ImageFormat {
                 | Self::Ico
                 | Self::Qoi
                 | Self::Tga
+                | Self::Hdr
+                | Self::Exr
         )
     }
 
@@ -112,6 +118,8 @@ impl ImageFormat {
             Self::Ico => "ICO",
             Self::Qoi => "QOI",
             Self::Tga => "TGA",
+            Self::Hdr => "HDR",
+            Self::Exr => "EXR",
             Self::Other => "Image",
         }
     }
@@ -144,6 +152,8 @@ impl ImageFormat {
             Self::Ico => &["image/vnd.microsoft.icon", "image/x-icon"],
             Self::Qoi => &["image/qoi"],
             Self::Tga => &["image/x-tga"],
+            Self::Hdr => &["image/vnd.radiance"],
+            Self::Exr => &["image/x-exr"],
             Self::Other => &["image/*"],
         }
     }
@@ -191,6 +201,53 @@ impl ExifOrientation {
         } else {
             (width, height)
         }
+    }
+
+    /// Applies an EXIF orientation to a 2×2 reference grid `[TL, TR, BL, BR]`.
+    fn apply_grid(self, g: [u8; 4]) -> [u8; 4] {
+        match self {
+            Self::Normal => [g[0], g[1], g[2], g[3]],
+            Self::FlipHorizontal => [g[1], g[0], g[3], g[2]],
+            Self::Rotate180 => [g[3], g[2], g[1], g[0]],
+            Self::FlipVertical => [g[2], g[3], g[0], g[1]],
+            Self::Transpose => [g[0], g[2], g[1], g[3]],
+            Self::Rotate90 => [g[2], g[0], g[3], g[1]],
+            Self::Transverse => [g[3], g[1], g[2], g[0]],
+            Self::Rotate270 => [g[1], g[3], g[0], g[2]],
+        }
+    }
+
+    /// Composes `self` (applied first) with an interactive `TransformState` (applied second)
+    /// in the D4 dihedral group, returning the equivalent single EXIF Orientation tag (`1..=8`).
+    pub fn compose(self, transform: TransformState) -> Self {
+        let mut g = self.apply_grid([0, 1, 2, 3]);
+        g = match transform.rotation {
+            RotationQuarter::Deg0 => g,
+            RotationQuarter::Deg90 => Self::Rotate90.apply_grid(g),
+            RotationQuarter::Deg180 => Self::Rotate180.apply_grid(g),
+            RotationQuarter::Deg270 => Self::Rotate270.apply_grid(g),
+        };
+        if transform.flip_h {
+            g = Self::FlipHorizontal.apply_grid(g);
+        }
+        if transform.flip_v {
+            g = Self::FlipVertical.apply_grid(g);
+        }
+        for candidate in [
+            Self::Normal,
+            Self::FlipHorizontal,
+            Self::Rotate180,
+            Self::FlipVertical,
+            Self::Transpose,
+            Self::Rotate90,
+            Self::Transverse,
+            Self::Rotate270,
+        ] {
+            if candidate.apply_grid([0, 1, 2, 3]) == g {
+                return candidate;
+            }
+        }
+        Self::Normal
     }
 }
 
@@ -415,6 +472,14 @@ pub struct ExifMetadata {
     pub shutter_speed: Option<String>,
     pub iso: Option<String>,
     pub date_taken: Option<String>,
+    pub exposure_bias: Option<String>,
+    pub metering_mode: Option<String>,
+    pub flash: Option<String>,
+    pub white_balance: Option<String>,
+    pub software: Option<String>,
+    pub copyright: Option<String>,
+    pub gps_lat_lon: Option<(f64, f64)>,
+    pub all_tags: Vec<(String, String)>,
     pub width: u32,
     pub height: u32,
     pub file_size_bytes: u64,
@@ -479,6 +544,171 @@ pub struct CropRect {
     pub height: u32,
 }
 
+/// Vector / blur / text annotation tools for Screenshot Markup mode (`A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationTool {
+    Arrow,
+    Rect,
+    Line,
+    Highlight,
+    Blur,
+    Text,
+}
+
+impl AnnotationTool {
+    pub const ALL: [AnnotationTool; 6] = [
+        Self::Arrow,
+        Self::Rect,
+        Self::Line,
+        Self::Highlight,
+        Self::Blur,
+        Self::Text,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Arrow => "Arrow",
+            Self::Rect => "Rect",
+            Self::Line => "Line",
+            Self::Highlight => "Highlight",
+            Self::Blur => "Blur",
+            Self::Text => "Text",
+        }
+    }
+}
+
+/// Accent palette used by Screenshot Markup annotations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnnotationColor {
+    #[default]
+    Red,
+    Amber,
+    Green,
+    Blue,
+    White,
+    Black,
+}
+
+impl AnnotationColor {
+    pub const ALL: [AnnotationColor; 6] = [
+        Self::Red,
+        Self::Amber,
+        Self::Green,
+        Self::Blue,
+        Self::White,
+        Self::Black,
+    ];
+
+    pub fn rgba(self) -> [u8; 4] {
+        match self {
+            Self::Red => [0xEF, 0x44, 0x44, 0xFF],
+            Self::Amber => [0xF5, 0x9E, 0x0B, 0xFF],
+            Self::Green => [0x22, 0xC5, 0x5E, 0xFF],
+            Self::Blue => [0x3B, 0x82, 0xF6, 0xFF],
+            Self::White => [0xF8, 0xFA, 0xFC, 0xFF],
+            Self::Black => [0x0F, 0x17, 0x2A, 0xFF],
+        }
+    }
+
+    pub fn hex_u32(self) -> u32 {
+        let [r, g, b, a] = self.rgba();
+        ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32)
+    }
+}
+
+/// A single non-destructive markup item stored in post-transform image pixel coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationItem {
+    pub tool: AnnotationTool,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub color: AnnotationColor,
+    pub stroke_px: f32,
+    pub text: String,
+}
+
+/// Culling flag stored persistently in `user.xdg.tags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CullFlag {
+    #[default]
+    Unflagged,
+    Picked,
+    Rejected,
+}
+
+/// Per-image culling state (flag + 0..=5 star rating).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PhotoTriage {
+    pub flag: CullFlag,
+    pub rating: u8,
+}
+
+impl PhotoTriage {
+    pub fn with_rating(mut self, rating: u8) -> Self {
+        self.rating = rating.min(5);
+        self
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.flag == CullFlag::Unflagged && self.rating == 0
+    }
+
+    pub fn stars_label(self) -> String {
+        if self.rating == 0 {
+            return String::new();
+        }
+        "★".repeat(self.rating.min(5) as usize)
+    }
+}
+
+/// Grid Overview filter mode for rapid culling workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridFilter {
+    #[default]
+    All,
+    Picked,
+    Rejected,
+    Rated,
+}
+
+impl GridFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Picked,
+            Self::Picked => Self::Rejected,
+            Self::Rejected => Self::Rated,
+            Self::Rated => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Picked => "Picked",
+            Self::Rejected => "Rejected",
+            Self::Rated => "Rated",
+        }
+    }
+
+    pub fn matches(self, triage: PhotoTriage) -> bool {
+        match self {
+            Self::All => true,
+            Self::Picked => triage.flag == CullFlag::Picked,
+            Self::Rejected => triage.flag == CullFlag::Rejected,
+            Self::Rated => triage.rating > 0,
+        }
+    }
+}
+
+/// Result returned by permanent save (`Ctrl+S`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveOutcome {
+    LosslessExifPatched(PathBuf),
+    SavedCopy(PathBuf),
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportRequest {
     pub output_path: PathBuf,
@@ -487,6 +717,8 @@ pub struct ExportRequest {
     pub quality: u8,
     pub crop: Option<CropRect>,
     pub transform: TransformState,
+    pub annotations: Vec<AnnotationItem>,
+    pub strip_metadata: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -735,6 +967,7 @@ pub enum ClipboardPayload {
     Text(String),
     PngBytes(Vec<u8>),
     FileUri(PathBuf),
+    FileUris(Vec<PathBuf>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -920,5 +1153,79 @@ mod tests {
         assert_eq!(cfg.slideshow_interval_secs, 1);
         assert_eq!(cfg.ram_budget_mib, 64);
         assert_eq!(cfg.gpu_budget_mib, 1024);
+    }
+
+    #[test]
+    fn exif_orientation_compose_covers_all_64_d4_pairs() {
+        let all = [
+            ExifOrientation::Normal,
+            ExifOrientation::FlipHorizontal,
+            ExifOrientation::Rotate180,
+            ExifOrientation::FlipVertical,
+            ExifOrientation::Transpose,
+            ExifOrientation::Rotate90,
+            ExifOrientation::Transverse,
+            ExifOrientation::Rotate270,
+        ];
+        let rots = [
+            RotationQuarter::Deg0,
+            RotationQuarter::Deg90,
+            RotationQuarter::Deg180,
+            RotationQuarter::Deg270,
+        ];
+        for orig in all {
+            for rot in rots {
+                for fh in [false, true] {
+                    for fv in [false, true] {
+                        let t = TransformState {
+                            rotation: rot,
+                            flip_h: fh,
+                            flip_v: fv,
+                        };
+                        let composed = orig.compose(t);
+                        let mut expected = orig.apply_grid([0, 1, 2, 3]);
+                        expected = match rot {
+                            RotationQuarter::Deg0 => expected,
+                            RotationQuarter::Deg90 => ExifOrientation::Rotate90.apply_grid(expected),
+                            RotationQuarter::Deg180 => ExifOrientation::Rotate180.apply_grid(expected),
+                            RotationQuarter::Deg270 => ExifOrientation::Rotate270.apply_grid(expected),
+                        };
+                        if fh {
+                            expected = ExifOrientation::FlipHorizontal.apply_grid(expected);
+                        }
+                        if fv {
+                            expected = ExifOrientation::FlipVertical.apply_grid(expected);
+                        }
+                        assert_eq!(composed.apply_grid([0, 1, 2, 3]), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hdr_exr_formats_and_grid_filter_work() {
+        assert_eq!(ImageFormat::from_extension("hdr"), ImageFormat::Hdr);
+        assert_eq!(ImageFormat::from_extension(".EXR"), ImageFormat::Exr);
+        assert!(ImageFormat::is_supported_extension("hdr"));
+        assert!(ImageFormat::is_supported_extension("exr"));
+        assert!(ImageFormat::Hdr.mime_types().contains(&"image/vnd.radiance"));
+        assert!(ImageFormat::Exr.mime_types().contains(&"image/x-exr"));
+
+        let picked = PhotoTriage {
+            flag: CullFlag::Picked,
+            rating: 4,
+        };
+        let rejected = PhotoTriage {
+            flag: CullFlag::Rejected,
+            rating: 0,
+        };
+        assert!(GridFilter::All.matches(rejected));
+        assert!(GridFilter::Picked.matches(picked));
+        assert!(!GridFilter::Picked.matches(rejected));
+        assert!(GridFilter::Rejected.matches(rejected));
+        assert!(GridFilter::Rated.matches(picked));
+        assert!(!GridFilter::Rated.matches(rejected));
+        assert_eq!(picked.stars_label(), "★★★★");
     }
 }

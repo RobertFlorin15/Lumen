@@ -6,8 +6,8 @@ use crate::error::LumenError;
 use crate::types::{
     CacheStats, ClipboardPayload, DecodeRequest, DecodedAsset, DecodedFrame, ExifMetadata,
     ExportRequest, ExternalAppEntry, FolderEntry, FolderEvent, HistogramData, ImageFormat,
-    ImageKey, PortalAppearance, PrintOutcome, ProbeInfo, SortOrder, ThumbnailSize, TileCoord,
-    TransformState, TrashReceipt, WallpaperOutcome,
+    ImageKey, PhotoTriage, PortalAppearance, PrintOutcome, ProbeInfo, SortOrder, ThumbnailSize,
+    TileCoord, TransformState, TrashReceipt, WallpaperOutcome,
 };
 
 /// Source of viewport-scaled Tier-1 frames, fixed 512×512 Tier-2 tiles, and exact pixel samples.
@@ -184,4 +184,10 @@ pub trait DesktopInterop: Send + Sync {
     fn list_open_with_apps(&self, format: ImageFormat) -> Vec<ExternalAppEntry>;
 
     fn launch_with_app(&self, exec_line: &str, path: &Path) -> Result<(), LumenError>;
+
+    fn open_external_url(&self, url: &str) -> Result<(), LumenError>;
+
+    fn read_photo_triage(&self, path: &Path) -> PhotoTriage;
+
+    fn write_photo_triage(&self, path: &Path, triage: PhotoTriage) -> Result<(), LumenError>;
 }
