@@ -81,6 +81,10 @@ impl ImageFormat {
                 | Self::Png
                 | Self::WebP
                 | Self::Gif
+                | Self::Svg
+                | Self::Jxl
+                | Self::Avif
+                | Self::Raw
                 | Self::Tiff
                 | Self::Bmp
                 | Self::Ico
@@ -286,6 +290,17 @@ pub enum ColorSpaceInfo {
     Unknown,
 }
 
+impl ColorSpaceInfo {
+    pub fn badge_label(&self) -> Option<String> {
+        match self {
+            Self::SRgb | Self::Unknown => None,
+            Self::DisplayP3 => Some("Display P3".into()),
+            Self::AdobeRgb => Some("Adobe RGB".into()),
+            Self::IccProfile { description } => (!description.is_empty()).then(|| description.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProbeInfo {
     pub format: ImageFormat,
@@ -463,6 +478,22 @@ pub struct TrashReceipt {
 pub enum ThumbnailSize {
     Normal, // 128px max edge
     Large,  // 256px max edge
+}
+
+impl ThumbnailSize {
+    pub fn max_edge_px(self) -> u32 {
+        match self {
+            Self::Normal => 128,
+            Self::Large => 256,
+        }
+    }
+
+    pub fn subdir_name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Large => "large",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

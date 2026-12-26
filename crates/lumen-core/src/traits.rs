@@ -17,6 +17,11 @@ pub trait TileSource: Send + Sync {
         512
     }
 
+    /// Returns true if this source is vector-backed and can re-rasterize crisply at any zoom.
+    fn is_vector(&self) -> bool {
+        false
+    }
+
     /// Produces a Tier-1 viewport-scaled BGRA8 frame with interactive transform applied.
     fn render_viewport_frame(
         &self,
@@ -28,6 +33,15 @@ pub trait TileSource: Send + Sync {
 
     /// Produces a single Tier-2 tile (clamped at image boundaries) in BGRA8.
     fn render_tile(&self, coord: TileCoord) -> Result<DecodedFrame, LumenError>;
+
+    /// Produces a single Tier-2 tile in post-transform display space without rotating the full image.
+    fn render_tile_transformed(
+        &self,
+        coord: TileCoord,
+        _transform: TransformState,
+    ) -> Result<DecodedFrame, LumenError> {
+        self.render_tile(coord)
+    }
 
     /// Reads exact RGBA8 pixel values in `[x..x+w, y..y+h]` for the Color Picker loupe.
     fn sample_region(&self, x: u32, y: u32, w: u32, h: u32) -> Option<Vec<[u8; 4]>>;

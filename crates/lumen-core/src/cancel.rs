@@ -34,6 +34,10 @@ impl GenerationTracker {
         self.tile_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    pub fn set_tile(&self, value: u64) {
+        self.tile_gen.fetch_max(value, Ordering::AcqRel);
+    }
+
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
     }

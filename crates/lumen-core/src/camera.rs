@@ -1,4 +1,4 @@
-use crate::types::TransformState;
+use crate::types::{TileCoord, TransformState};
 
 /// Minimum allowed zoom in device pixels per source image pixel (5%).
 pub const MIN_ZOOM: f32 = 0.05;
@@ -6,6 +6,17 @@ pub const MIN_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 32.0;
 /// Maximum long-edge dimension in device pixels for Tier-1 viewport-scaled atlas frames.
 pub const TIER1_MAX_EDGE_PX: u32 = 4096;
+/// Fixed edge length in pixels for Tier-2 tiles.
+pub const TIER2_TILE_SIZE: u32 = 512;
+/// Megapixel threshold above which rasters switch to Tier-2 tiling at zoom >= 100%.
+pub const TIER2_MEGAPIXEL_THRESHOLD: u64 = 16_000_000;
+/// Single-edge threshold above which rasters switch to Tier-2 tiling at zoom >= 100%.
+pub const TIER2_EDGE_THRESHOLD: u32 = 4096;
+/// Minimum zoom (400%) where the optional pixel grid overlay becomes active.
+pub const PIXEL_GRID_MIN_ZOOM: f32 = 4.0;
+/// Discrete zoom buckets (in hundredths, 100 = 1×) for vector SVG Tier-2 re-rasterization.
+pub const VECTOR_ZOOM_BUCKETS_HUNDREDTHS: &[u32] =
+    &[100, 150, 200, 300, 400, 600, 800, 1200, 1600];
 
 /// Pure math viewport camera for 120 Hz cursor-centered zoom, clamped pan, and fit/1:1 toggles.
 ///
@@ -249,6 +260,132 @@ impl ViewportCamera {
     ) -> u32 {
         (self.resolved_zoom(viewport_logical, scale_factor, native_size) * 100.0).round() as u32
     }
+
+    /// Returns whether Tier-2 512×512 tiling should be active for the current asset and zoom.
+    pub fn needs_tier2_tiling(native_size: (u32, u32), is_vector: bool, resolved_zoom: f32) -> bool {
+        if native_size.0 == 0 || native_size.1 == 0 {
+            return false;
+        }
+        if is_vector {
+            resolved_zoom > 1.05
+        } else {
+            let pixels = (native_size.0 as u64).saturating_mul(native_size.1 as u64);
+            resolved_zoom >= 0.99
+                && (pixels > TIER2_MEGAPIXEL_THRESHOLD
+                    || native_size.0.max(native_size.1) > TIER2_EDGE_THRESHOLD)
+        }
+    }
+
+    /// Rounds a continuous zoom factor up to the nearest discrete SVG zoom bucket (hundredths).
+    pub fn vector_zoom_bucket_hundredths(resolved_zoom: f32) -> u32 {
+        let target = (resolved_zoom.max(0.01) * 100.0).ceil() as u32;
+        for &bucket in VECTOR_ZOOM_BUCKETS_HUNDREDTHS {
+            if bucket >= target {
+                return bucket;
+            }
+        }
+        *VECTOR_ZOOM_BUCKETS_HUNDREDTHS.last().unwrap_or(&1600)
+    }
+
+    /// Computes visible Tier-2 tile coordinates (with optional overscan) sorted center-first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visible_tile_coords(
+        &self,
+        viewport_logical: (f32, f32),
+        scale_factor: f32,
+        native_size: (u32, u32),
+        tile_size: u32,
+        zoom_bucket_hundredths: u32,
+        overscan_tiles: u32,
+    ) -> Vec<TileCoord> {
+        let (eff_w, eff_h) = self.effective_image_size(native_size);
+        if eff_w == 0 || eff_h == 0 || tile_size == 0 {
+            return Vec::new();
+        }
+        let bucket = (zoom_bucket_hundredths as f32 / 100.0).max(0.1);
+        let virt_w = (eff_w as f32 * bucket).ceil().max(1.0);
+        let virt_h = (eff_h as f32 * bucket).ceil().max(1.0);
+
+        let cols = (virt_w / tile_size as f32).ceil().max(1.0) as i32;
+        let rows = (virt_h / tile_size as f32).ceil().max(1.0) as i32;
+
+        let (img_x, img_y, disp_w, disp_h) =
+            self.image_rect_logical(viewport_logical, scale_factor, native_size);
+        if disp_w <= 0.0 || disp_h <= 0.0 {
+            return Vec::new();
+        }
+
+        let vis_left = (0.0 - img_x).max(0.0);
+        let vis_top = (0.0 - img_y).max(0.0);
+        let vis_right = (viewport_logical.0 - img_x).min(disp_w);
+        let vis_bottom = (viewport_logical.1 - img_y).min(disp_h);
+        if vis_right <= vis_left || vis_bottom <= vis_top {
+            return Vec::new();
+        }
+
+        let px_per_logical_x = virt_w / disp_w;
+        let px_per_logical_y = virt_h / disp_h;
+        let c0 = ((vis_left * px_per_logical_x) / tile_size as f32).floor() as i32;
+        let r0 = ((vis_top * px_per_logical_y) / tile_size as f32).floor() as i32;
+        let c1 = ((vis_right * px_per_logical_x) / tile_size as f32).ceil() as i32 - 1;
+        let r1 = ((vis_bottom * px_per_logical_y) / tile_size as f32).ceil() as i32 - 1;
+
+        let over = overscan_tiles as i32;
+        let min_c = (c0 - over).clamp(0, cols - 1);
+        let max_c = (c1 + over).clamp(0, cols - 1);
+        let min_r = (r0 - over).clamp(0, rows - 1);
+        let max_r = (r1 + over).clamp(0, rows - 1);
+
+        let center_x = ((viewport_logical.0 * 0.5 - img_x) * px_per_logical_x) / tile_size as f32;
+        let center_y = ((viewport_logical.1 * 0.5 - img_y) * px_per_logical_y) / tile_size as f32;
+
+        let mut coords = Vec::with_capacity(((max_c - min_c + 1) * (max_r - min_r + 1)) as usize);
+        for row in min_r..=max_r {
+            for col in min_c..=max_c {
+                coords.push(TileCoord {
+                    col: col as u32,
+                    row: row as u32,
+                    zoom_bucket_hundredths,
+                });
+            }
+        }
+
+        coords.sort_by(|a, b| {
+            let da_x = a.col as f32 + 0.5 - center_x;
+            let da_y = a.row as f32 + 0.5 - center_y;
+            let db_x = b.col as f32 + 0.5 - center_x;
+            let db_y = b.row as f32 + 0.5 - center_y;
+            let da = da_x * da_x + da_y * da_y;
+            let db = db_x * db_x + db_y * db_y;
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        coords
+    }
+
+    /// Computes exact logical `(x, y, w, h)` for a Tier-2 tile aligned with `image_rect_logical`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tile_rect_logical(
+        &self,
+        coord: TileCoord,
+        tile_w: u32,
+        tile_h: u32,
+        tile_size: u32,
+        viewport_logical: (f32, f32),
+        scale_factor: f32,
+        native_size: (u32, u32),
+    ) -> (f32, f32, f32, f32) {
+        let (eff_w, eff_h) = self.effective_image_size(native_size);
+        let bucket = (coord.zoom_bucket_hundredths as f32 / 100.0).max(0.1);
+        let virt_w = (eff_w as f32 * bucket).ceil().max(1.0);
+        let virt_h = (eff_h as f32 * bucket).ceil().max(1.0);
+        let (img_x, img_y, disp_w, disp_h) =
+            self.image_rect_logical(viewport_logical, scale_factor, native_size);
+        let lx = img_x + (coord.col as f32 * tile_size as f32 / virt_w) * disp_w;
+        let ly = img_y + (coord.row as f32 * tile_size as f32 / virt_h) * disp_h;
+        let lw = (tile_w as f32 / virt_w) * disp_w;
+        let lh = (tile_h as f32 / virt_h) * disp_h;
+        (lx, ly, lw, lh)
+    }
 }
 
 #[cfg(test)]
@@ -319,5 +456,40 @@ mod tests {
         let (tw, th) = cam.desired_tier1_device_size(vp, 1.0, native);
         assert!(tw <= TIER1_MAX_EDGE_PX && th <= TIER1_MAX_EDGE_PX);
         assert_eq!(tw, 4096);
+    }
+
+    #[test]
+    fn tier2_tiling_thresholds_and_vector_buckets() {
+        assert!(!ViewportCamera::needs_tier2_tiling((1920, 1080), false, 1.0));
+        assert!(ViewportCamera::needs_tier2_tiling((6000, 4000), false, 1.0));
+        assert!(!ViewportCamera::needs_tier2_tiling((6000, 4000), false, 0.5));
+        assert!(ViewportCamera::needs_tier2_tiling((5000, 100), false, 1.0));
+        assert!(ViewportCamera::needs_tier2_tiling((128, 128), true, 1.5));
+        assert!(!ViewportCamera::needs_tier2_tiling((128, 128), true, 1.0));
+
+        assert_eq!(ViewportCamera::vector_zoom_bucket_hundredths(1.0), 100);
+        assert_eq!(ViewportCamera::vector_zoom_bucket_hundredths(1.2), 150);
+        assert_eq!(ViewportCamera::vector_zoom_bucket_hundredths(2.1), 300);
+        assert_eq!(ViewportCamera::vector_zoom_bucket_hundredths(30.0), 1600);
+    }
+
+    #[test]
+    fn visible_tiles_overscan_and_alignment() {
+        let mut cam = ViewportCamera::default();
+        let vp = (1024.0, 768.0);
+        let native = (4096, 4096);
+        cam.set_zoom_100((512.0, 384.0), vp, 1.0, native);
+
+        let tiles = cam.visible_tile_coords(vp, 1.0, native, 512, 100, 1);
+        assert!(!tiles.is_empty());
+        // Center tile should be closer to the center than the last tile.
+        let (fx, fy, fw, fh) = cam.tile_rect_logical(tiles[0], 512, 512, 512, vp, 1.0, native);
+        assert!((fw - 512.0).abs() < 0.01 && (fh - 512.0).abs() < 0.01);
+        let (ix, iy, _, _) = cam.image_rect_logical(vp, 1.0, native);
+        assert!(fx >= ix - 0.01 && fy >= iy - 0.01);
+
+        // With 1-tile overscan we should include surrounding tiles clamped to 0..8
+        assert!(tiles.iter().all(|t| t.col < 8 && t.row < 8));
+        assert!(tiles.iter().any(|t| t.col == 2 && t.row == 2));
     }
 }
