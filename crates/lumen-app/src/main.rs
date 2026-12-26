@@ -16,7 +16,9 @@ use lumen_core::{
     LruImageCache, PrefetchPlanner, SortOrder,
 };
 use lumen_decode::LumenDecoder;
-use lumen_interop::{LinuxFolderSource, load_config, load_theme_slug};
+use lumen_interop::{
+    IpcRequest, LinuxFolderSource, load_config, load_theme_slug, try_send_to_running_instance,
+};
 use lumen_ui::{BackendEvent, LumenViewer, ThemeKind, UiCommand};
 
 use crate::cli::CliArgs;
@@ -307,10 +309,29 @@ fn main() {
         std::process::exit(run_bench_scrub(d));
     }
 
+    let config = load_config();
+    let bench_mode = args.bench_exit_after_first_frame;
+    if !bench_mode
+        && (args.reuse_instance || config.single_instance)
+        && !args.targets.is_empty()
+    {
+        let resolved: Vec<_> = args
+            .targets
+            .iter()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+        let req = IpcRequest {
+            paths: resolved,
+            start_compare: args.start_compare,
+        };
+        if try_send_to_running_instance(&req) {
+            return;
+        }
+    }
+
     #[cfg(target_os = "linux")]
     configure_gpu_fast_path();
 
-    let config = load_config();
     let cli_theme_locked = args.theme.is_some();
     let initial_theme = args
         .theme
@@ -332,6 +353,7 @@ fn main() {
         args.targets,
         config.clone(),
         (1280, 800),
+        !bench_mode,
         event_tx,
         cmd_tx.clone(),
         cmd_rx,

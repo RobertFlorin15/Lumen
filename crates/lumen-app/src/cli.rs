@@ -61,6 +61,7 @@ pub struct CliArgs {
     pub targets: Vec<PathBuf>,
     pub theme: Option<ThemeKind>,
     pub start_compare: bool,
+    pub reuse_instance: bool,
     pub bench_exit_after_first_frame: bool,
     pub bench_decode: Option<PathBuf>,
     pub bench_scrub: Option<PathBuf>,
@@ -98,6 +99,9 @@ impl CliArgs {
                 Long("compare") => {
                     args.start_compare = true;
                 }
+                Long("reuse") => {
+                    args.reuse_instance = true;
+                }
                 Long("bench-exit-after-first-frame") => {
                     args.bench_exit_after_first_frame = true;
                 }
@@ -134,6 +138,7 @@ ARGS:
 OPTIONS:
     --theme <THEME>                 carbon-dark | slate-dark | pure-light | paper-light
     --compare                       Open immediately in Compare Mode when 2+ images are available
+    --reuse                         Forward target paths to a running Lumen instance if present
     --bench-exit-after-first-frame  Print startup latency (ms) after first frame and exit
     --bench-decode <PATH>           Headless decode + Tier-1 viewport benchmark (5 runs)
     --bench-scrub <DIR>             Headless arrow-key scrub + cache hit benchmark
@@ -173,9 +178,11 @@ mod tests {
         args.targets.push(parse_path_arg(OsString::from("file:///tmp/one.jpg")));
         args.targets.push(parse_path_arg(OsString::from("/tmp/two.png")));
         args.start_compare = true;
+        args.reuse_instance = true;
         assert_eq!(args.targets.len(), 2);
         assert_eq!(args.targets[0], PathBuf::from("/tmp/one.jpg"));
         assert_eq!(args.targets[1], PathBuf::from("/tmp/two.png"));
         assert!(args.start_compare);
+        assert!(args.reuse_instance);
     }
 }

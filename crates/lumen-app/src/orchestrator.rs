@@ -10,12 +10,13 @@ use lumen_core::{
     ClipboardPayload, CropRect, DecodeRequest, DesktopInterop, ExportFormat, ExportRequest,
     FolderEntry, FolderEvent, FolderSource, GenerationTracker, ImageCache, ImageDecoder,
     ImageFormat, ImageKey, LruImageCache, LumenConfig, LumenError, PixelSamplePatch,
-    PrefetchPlanner, PrintOutcome, RawDecodeMode, SortOrder, ThumbnailSize, TileCoord,
-    TransformState, WallpaperOutcome, WatchHandle,
+    PrefetchPlanner, PrintOutcome, RawDecodeMode, SimilarityMatch, SortOrder, ThumbnailSize,
+    TileCoord, TransformState, WallpaperOutcome, WatchHandle,
 };
-use lumen_decode::{LumenDecoder, render_scaled_animation_frames};
+use lumen_decode::{LumenDecoder, render_scaled_animation_frames, smart};
 use lumen_interop::{
-    LinuxDesktopInterop, LinuxFolderSource, save_config, save_theme_slug, sort_entries,
+    IpcServerGuard, LinuxDesktopInterop, LinuxFolderSource, save_config, save_theme_slug,
+    sort_entries, start_ipc_listener,
 };
 use lumen_ui::{BackendEvent, UiCommand};
 use parking_lot::{Condvar, Mutex};
@@ -85,6 +86,15 @@ enum DecodeTask {
     ExportAnimationFrame {
         key: ImageKey,
         frame_index: usize,
+        transform: TransformState,
+    },
+    DetectQr {
+        key: ImageKey,
+        nav_gen: u64,
+        transform: TransformState,
+    },
+    RunOcr {
+        key: ImageKey,
         transform: TransformState,
     },
     WarmNeighbor {
@@ -711,6 +721,63 @@ impl DecodePool {
                     }
                 }
             }
+            DecodeTask::DetectQr {
+                key,
+                nav_gen,
+                transform,
+            } => {
+                if generations.is_shutdown() || generations.current_nav() != nav_gen {
+                    return;
+                }
+                let Some(asset) = cache.get(&key) else {
+                    return;
+                };
+                let payloads = smart::detect_qr_for_source(asset.source.as_ref(), transform);
+                if generations.current_nav() != nav_gen {
+                    return;
+                }
+                let _ = event_tx.send(BackendEvent::QrDetected {
+                    key,
+                    nav_gen,
+                    payloads,
+                });
+            }
+            DecodeTask::RunOcr { key, transform } => {
+                let asset = if let Some(cached) = cache.get(&key) {
+                    cached
+                } else {
+                    let cancel = GenerationTracker::never_cancelled();
+                    let req = DecodeRequest {
+                        key: key.clone(),
+                        target_viewport_px: None,
+                        raw_mode: RawDecodeMode::FastEmbeddedPreview,
+                        apply_icc_to_srgb: true,
+                        apply_exif_orientation: true,
+                    };
+                    match decoder.decode(&req, &cancel) {
+                        Ok(d) => Arc::new(d),
+                        Err(e) => {
+                            let _ = event_tx
+                                .send(BackendEvent::ToastError(format!("OCR decode failed: {e}")));
+                            return;
+                        }
+                    }
+                };
+                match decoder.encode_png_bytes(asset.source.as_ref(), transform, &[]) {
+                    Ok(png) => match interop.run_local_ocr(&png) {
+                        Ok(text) => {
+                            let _ = event_tx.send(BackendEvent::OcrCompleted { key, text });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BackendEvent::ToastError(e.to_string()));
+                        }
+                    },
+                    Err(e) => {
+                        let _ = event_tx
+                            .send(BackendEvent::ToastError(format!("OCR render failed: {e}")));
+                    }
+                }
+            }
             DecodeTask::WarmNeighbor {
                 key,
                 nav_gen,
@@ -897,6 +964,7 @@ impl Orchestrator {
         initial_targets: Vec<PathBuf>,
         config: LumenConfig,
         initial_viewport_px: (u32, u32),
+        enable_ipc: bool,
         event_tx: Sender<BackendEvent>,
         cmd_tx: Sender<UiCommand>,
         cmd_rx: Receiver<UiCommand>,
@@ -940,6 +1008,7 @@ impl Orchestrator {
                     config.sort_order,
                     initial_viewport_px,
                     initial_nav,
+                    enable_ipc,
                     pool_for_coord,
                     cache,
                     gen_for_coord,
@@ -1033,6 +1102,7 @@ fn run_coordinator(
     mut current_sort: SortOrder,
     initial_viewport_px: (u32, u32),
     initial_nav: u64,
+    enable_ipc: bool,
     pool: Arc<DecodePool>,
     cache: Arc<LruImageCache>,
     generations: Arc<GenerationTracker>,
@@ -1052,6 +1122,7 @@ fn run_coordinator(
     let mut active_viewport = initial_viewport_px;
     let mut _watch_handle: Option<WatchHandle> = None;
     let mut _portal_handle: Option<WatchHandle> = None;
+    let mut _ipc_guard: Option<IpcServerGuard> = None;
     let mut deferred_started = false;
 
     let bind_directory = |dir: &Path,
@@ -1140,7 +1211,8 @@ fn run_coordinator(
         }
     };
 
-    let subscribe_portal = |portal_handle: &mut Option<WatchHandle>| {
+    let subscribe_portal = |portal_handle: &mut Option<WatchHandle>,
+                            ipc_guard: &mut Option<IpcServerGuard>| {
         if portal_handle.is_none() {
             let portal_tx = event_tx.clone();
             *portal_handle = interop
@@ -1149,10 +1221,21 @@ fn run_coordinator(
                 }))
                 .ok();
         }
+        if enable_ipc && ipc_guard.is_none() {
+            let ipc_tx = event_tx.clone();
+            *ipc_guard = start_ipc_listener(Box::new(move |req| {
+                let _ = ipc_tx.send(BackendEvent::ExternalOpenRequested {
+                    paths: req.paths,
+                    start_compare: req.start_compare,
+                });
+            }))
+            .ok();
+        }
     };
 
     let start_deferred = |deferred_started: &mut bool,
                           portal_handle: &mut Option<WatchHandle>,
+                          ipc_guard: &mut Option<IpcServerGuard>,
                           entries: &mut Vec<FolderEntry>,
                           active_index: &mut Option<usize>,
                           watch_handle: &mut Option<WatchHandle>,
@@ -1166,7 +1249,7 @@ fn run_coordinator(
             return;
         }
         *deferred_started = true;
-        subscribe_portal(portal_handle);
+        subscribe_portal(portal_handle, ipc_guard);
         if let Some(paths) = explicit {
             bind_explicit(
                 paths,
@@ -1200,6 +1283,7 @@ fn run_coordinator(
         start_deferred(
             &mut deferred_started,
             &mut _portal_handle,
+            &mut _ipc_guard,
             &mut entries,
             &mut active_index,
             &mut _watch_handle,
@@ -1227,6 +1311,7 @@ fn run_coordinator(
                 start_deferred(
                     &mut deferred_started,
                     &mut _portal_handle,
+                    &mut _ipc_guard,
                     &mut entries,
                     &mut active_index,
                     &mut _watch_handle,
@@ -1241,7 +1326,7 @@ fn run_coordinator(
             CoordMsg::Ui(UiCommand::OpenPath(path)) => {
                 if !deferred_started {
                     deferred_started = true;
-                    subscribe_portal(&mut _portal_handle);
+                    subscribe_portal(&mut _portal_handle, &mut _ipc_guard);
                 }
                 explicit_files = None;
                 let (new_dir, new_file) = split_target_path(Some(path));
@@ -1287,7 +1372,7 @@ fn run_coordinator(
                 }
                 if !deferred_started {
                     deferred_started = true;
-                    subscribe_portal(&mut _portal_handle);
+                    subscribe_portal(&mut _portal_handle, &mut _ipc_guard);
                 }
                 target_dir = None;
                 explicit_files = Some(paths.clone());
@@ -1639,6 +1724,7 @@ fn run_coordinator(
                 start_deferred(
                     &mut deferred_started,
                     &mut _portal_handle,
+                    &mut _ipc_guard,
                     &mut entries,
                     &mut active_index,
                     &mut _watch_handle,
@@ -1766,6 +1852,7 @@ fn run_coordinator(
                 start_deferred(
                     &mut deferred_started,
                     &mut _portal_handle,
+                    &mut _ipc_guard,
                     &mut entries,
                     &mut active_index,
                     &mut _watch_handle,
@@ -1930,6 +2017,7 @@ fn run_coordinator(
                 start_deferred(
                     &mut deferred_started,
                     &mut _portal_handle,
+                    &mut _ipc_guard,
                     &mut entries,
                     &mut active_index,
                     &mut _watch_handle,
@@ -2056,6 +2144,91 @@ fn run_coordinator(
             }
             CoordMsg::Ui(UiCommand::ThemeChanged(kind)) => {
                 save_theme_slug(kind.slug());
+            }
+            CoordMsg::Ui(UiCommand::DetectQr {
+                key,
+                nav_gen,
+                transform,
+            }) => {
+                pool.submit(
+                    JobPriority::P2Metadata,
+                    DecodeTask::DetectQr {
+                        key,
+                        nav_gen,
+                        transform,
+                    },
+                );
+            }
+            CoordMsg::Ui(UiCommand::RunOcr { key, transform }) => {
+                pool.submit(
+                    JobPriority::P1Interactive,
+                    DecodeTask::RunOcr { key, transform },
+                );
+            }
+            CoordMsg::Ui(UiCommand::FindSimilar { key, nav_gen }) => {
+                let candidates = entries.clone();
+                let cache_clone = Arc::clone(&cache);
+                let gen_clone = Arc::clone(&generations);
+                let tx = event_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("lumen-similar".into())
+                    .spawn(move || {
+                        let decoder = LumenDecoder::new();
+                        let cancel = gen_clone.token_for_nav(nav_gen);
+                        let target_hash = if let Some(cached) = cache_clone.get(&key) {
+                            smart::compute_dhash_for_source(cached.source.as_ref())
+                        } else {
+                            let req = DecodeRequest::fast_viewport(key.clone(), (128, 128));
+                            decoder
+                                .decode(&req, &cancel)
+                                .ok()
+                                .and_then(|a| smart::compute_dhash_for_source(a.source.as_ref()))
+                        };
+                        let Some(ref_hash) = target_hash else {
+                            let _ = tx.send(BackendEvent::SimilarFound {
+                                key,
+                                nav_gen,
+                                matches: Vec::new(),
+                            });
+                            return;
+                        };
+                        let mut matches: Vec<SimilarityMatch> = Vec::new();
+                        for entry in candidates {
+                            if gen_clone.is_shutdown() || cancel.is_cancelled() {
+                                return;
+                            }
+                            if entry.path == key.path {
+                                continue;
+                            }
+                            let ekey = entry.image_key();
+                            let h = if let Some(cached) = cache_clone.get(&ekey) {
+                                smart::compute_dhash_for_source(cached.source.as_ref())
+                            } else {
+                                let req = DecodeRequest::fast_viewport(ekey, (128, 128));
+                                decoder
+                                    .decode(&req, &cancel)
+                                    .ok()
+                                    .and_then(|a| smart::compute_dhash_for_source(a.source.as_ref()))
+                            };
+                            if let Some(cand_hash) = h {
+                                let dist = smart::dhash_distance(ref_hash, cand_hash);
+                                if dist <= 12 {
+                                    matches.push(SimilarityMatch {
+                                        path: entry.path,
+                                        distance: dist,
+                                    });
+                                }
+                            }
+                        }
+                        matches.sort_by(|a, b| a.distance.cmp(&b.distance).then_with(|| a.path.cmp(&b.path)));
+                        if !cancel.is_cancelled() && gen_clone.current_nav() == nav_gen {
+                            let _ = tx.send(BackendEvent::SimilarFound {
+                                key,
+                                nav_gen,
+                                matches,
+                            });
+                        }
+                    });
             }
             CoordMsg::FsChanged => {
                 let Some(ref dir) = target_dir else {
