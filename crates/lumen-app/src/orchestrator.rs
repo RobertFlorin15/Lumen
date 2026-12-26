@@ -7,9 +7,10 @@ use std::thread;
 
 use flume::{Receiver, Sender};
 use lumen_core::{
-    DecodeRequest, DesktopInterop, FolderEntry, FolderEvent, FolderSource, GenerationTracker,
-    ImageCache, ImageDecoder, ImageKey, LruImageCache, LumenError, PrefetchPlanner, RawDecodeMode,
-    SortOrder, ThumbnailSize, TileCoord, TransformState, WatchHandle,
+    ClipboardPayload, CropRect, DecodeRequest, DesktopInterop, ExportFormat, ExportRequest,
+    FolderEntry, FolderEvent, FolderSource, GenerationTracker, ImageCache, ImageDecoder, ImageKey,
+    LruImageCache, LumenError, PixelSamplePatch, PrefetchPlanner, RawDecodeMode, SortOrder,
+    ThumbnailSize, TileCoord, TransformState, WatchHandle,
 };
 use lumen_decode::{LumenDecoder, render_scaled_animation_frames};
 use lumen_interop::{LinuxDesktopInterop, LinuxFolderSource, save_theme_slug};
@@ -20,7 +21,6 @@ use parking_lot::{Condvar, Mutex};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum JobPriority {
     P3Prefetch = 0,
-    #[allow(dead_code)] // Reserved for Phase 3 EXIF + histogram extraction jobs.
     P2Metadata = 1,
     P1Interactive = 2,
     P0Critical = 3,
@@ -34,6 +34,11 @@ enum DecodeTask {
         transform: TransformState,
         high_quality: bool,
     },
+    LoadCompareB {
+        key: ImageKey,
+        compare_gen: u64,
+        viewport_px: (u32, u32),
+    },
     RenderTile {
         key: ImageKey,
         nav_gen: u64,
@@ -45,6 +50,30 @@ enum DecodeTask {
         key: ImageKey,
         nav_gen: u64,
         viewport_px: (u32, u32),
+        transform: TransformState,
+    },
+    LoadInspector {
+        key: ImageKey,
+        nav_gen: u64,
+    },
+    SamplePixels {
+        key: ImageKey,
+        nav_gen: u64,
+        sample_gen: u64,
+        center_x: u32,
+        center_y: u32,
+        side: u32,
+        transform: TransformState,
+    },
+    ExportCrop {
+        key: ImageKey,
+        format: ExportFormat,
+        quality: u8,
+        crop: Option<CropRect>,
+        transform: TransformState,
+    },
+    CopyImageToClipboard {
+        key: ImageKey,
         transform: TransformState,
     },
     WarmNeighbor {
@@ -124,6 +153,7 @@ impl DecodePool {
                 .name(format!("lumen-decode-{i}"))
                 .spawn(move || {
                     let decoder = LumenDecoder::new();
+                    let interop = LinuxDesktopInterop::new();
                     loop {
                         let task = {
                             let (lock, cvar) = &*shared;
@@ -138,7 +168,7 @@ impl DecodePool {
                                 cvar.wait(&mut guard);
                             }
                         };
-                        Self::execute_task(&decoder, &cache, &generations, &event_tx, task);
+                        Self::execute_task(&decoder, &interop, &cache, &generations, &event_tx, task);
                     }
                 })
                 .expect("failed to spawn decode worker thread");
@@ -166,6 +196,7 @@ impl DecodePool {
 
     fn execute_task(
         decoder: &LumenDecoder,
+        interop: &LinuxDesktopInterop,
         cache: &LruImageCache,
         generations: &Arc<GenerationTracker>,
         event_tx: &Sender<BackendEvent>,
@@ -275,6 +306,60 @@ impl DecodePool {
                     animation_frames,
                 });
             }
+            DecodeTask::LoadCompareB {
+                key,
+                compare_gen,
+                viewport_px,
+            } => {
+                if generations.is_shutdown() || generations.current_compare() != compare_gen {
+                    return;
+                }
+                let asset = if let Some(cached) = cache.get(&key) {
+                    cached
+                } else {
+                    let cancel = GenerationTracker::never_cancelled();
+                    let req = DecodeRequest::fast_viewport(key.clone(), viewport_px);
+                    match decoder.decode(&req, &cancel) {
+                        Ok(decoded) => {
+                            let arc = Arc::new(decoded);
+                            cache.insert(key.clone(), Arc::clone(&arc));
+                            arc
+                        }
+                        Err(err) => {
+                            let _ = event_tx.send(BackendEvent::ToastError(format!(
+                                "Compare load failed: {err}"
+                            )));
+                            return;
+                        }
+                    }
+                };
+                if generations.current_compare() != compare_gen {
+                    return;
+                }
+                let frame = asset.initial_frame.clone().or_else(|| {
+                    asset
+                        .source
+                        .render_viewport_frame(
+                            viewport_px.0,
+                            viewport_px.1,
+                            TransformState::default(),
+                            true,
+                        )
+                        .ok()
+                });
+                if let Some(frame) = frame {
+                    let _ = event_tx.send(BackendEvent::CompareFrameReady {
+                        key,
+                        compare_gen,
+                        frame,
+                        native_size: asset.source.native_size(),
+                        format: asset.info.format,
+                        has_alpha: asset.info.has_alpha,
+                        is_vector: asset.source.is_vector(),
+                        color_space: asset.info.color_space.clone(),
+                    });
+                }
+            }
             DecodeTask::RenderTile {
                 key,
                 nav_gen,
@@ -371,6 +456,161 @@ impl DecodePool {
                     color_space: arc.info.color_space.clone(),
                     animation_frames: None,
                 });
+            }
+            DecodeTask::LoadInspector { key, nav_gen } => {
+                if generations.is_shutdown() || generations.current_nav() != nav_gen {
+                    return;
+                }
+                let exif = decoder.extract_exif(&key.path).unwrap_or_default();
+                let histogram = if let Some(asset) = cache.get(&key) {
+                    decoder.compute_histogram(asset.source.as_ref())
+                } else {
+                    let cancel = generations.token_for_nav(nav_gen);
+                    let req = DecodeRequest::fast_viewport(key.clone(), (1024, 1024));
+                    decoder
+                        .decode(&req, &cancel)
+                        .map(|a| decoder.compute_histogram(a.source.as_ref()))
+                        .unwrap_or_default()
+                };
+                if generations.current_nav() != nav_gen {
+                    return;
+                }
+                let _ = event_tx.send(BackendEvent::InspectorReady {
+                    key,
+                    nav_gen,
+                    exif: Box::new(exif),
+                    histogram: Box::new(histogram),
+                });
+            }
+            DecodeTask::SamplePixels {
+                key,
+                nav_gen,
+                sample_gen,
+                center_x,
+                center_y,
+                side,
+                transform,
+            } => {
+                if generations.is_shutdown()
+                    || generations.current_nav() != nav_gen
+                    || generations.current_sample() != sample_gen
+                {
+                    return;
+                }
+                let Some(asset) = cache.get(&key) else {
+                    return;
+                };
+                let half = (side / 2) as i32;
+                let Some(pixels) = asset.source.sample_region_transformed(
+                    center_x as i32 - half,
+                    center_y as i32 - half,
+                    side,
+                    side,
+                    transform,
+                ) else {
+                    return;
+                };
+                let center_idx = (half as usize) * (side as usize) + (half as usize);
+                let center_rgba = pixels.get(center_idx).copied().unwrap_or([0, 0, 0, 0]);
+                if generations.current_sample() != sample_gen {
+                    return;
+                }
+                let _ = event_tx.send(BackendEvent::PixelSampleReady {
+                    key,
+                    nav_gen,
+                    sample_gen,
+                    patch: PixelSamplePatch {
+                        center_x,
+                        center_y,
+                        side,
+                        pixels,
+                        center_rgba,
+                    },
+                });
+            }
+            DecodeTask::ExportCrop {
+                key,
+                format,
+                quality,
+                crop,
+                transform,
+            } => {
+                let asset = if let Some(cached) = cache.get(&key) {
+                    cached
+                } else {
+                    let cancel = GenerationTracker::never_cancelled();
+                    let req = DecodeRequest {
+                        key: key.clone(),
+                        target_viewport_px: None,
+                        raw_mode: RawDecodeMode::FullDemosaic,
+                        apply_icc_to_srgb: true,
+                        apply_exif_orientation: true,
+                    };
+                    match decoder.decode(&req, &cancel) {
+                        Ok(d) => Arc::new(d),
+                        Err(e) => {
+                            let _ = event_tx
+                                .send(BackendEvent::ToastError(format!("Export failed: {e}")));
+                            return;
+                        }
+                    }
+                };
+                let output_path =
+                    LumenDecoder::non_destructive_export_path(&key.path, format, crop.is_some());
+                let req = ExportRequest {
+                    output_path: output_path.clone(),
+                    format,
+                    quality,
+                    crop,
+                    transform,
+                };
+                match decoder.export_crop(asset.source.as_ref(), &req) {
+                    Ok(()) => {
+                        let _ = event_tx.send(BackendEvent::ExportCompleted { output_path });
+                    }
+                    Err(e) => {
+                        let _ =
+                            event_tx.send(BackendEvent::ToastError(format!("Export failed: {e}")));
+                    }
+                }
+            }
+            DecodeTask::CopyImageToClipboard { key, transform } => {
+                let asset = if let Some(cached) = cache.get(&key) {
+                    cached
+                } else {
+                    let cancel = GenerationTracker::never_cancelled();
+                    let req = DecodeRequest {
+                        key: key.clone(),
+                        target_viewport_px: None,
+                        raw_mode: RawDecodeMode::FastEmbeddedPreview,
+                        apply_icc_to_srgb: true,
+                        apply_exif_orientation: true,
+                    };
+                    match decoder.decode(&req, &cancel) {
+                        Ok(d) => Arc::new(d),
+                        Err(e) => {
+                            let _ = event_tx
+                                .send(BackendEvent::ToastError(format!("Copy failed: {e}")));
+                            return;
+                        }
+                    }
+                };
+                match decoder.encode_png_bytes(asset.source.as_ref(), transform) {
+                    Ok(png) => match interop.copy_to_clipboard(ClipboardPayload::PngBytes(png)) {
+                        Ok(()) => {
+                            let _ = event_tx.send(BackendEvent::ToastInfo(
+                                "Copied image to clipboard".into(),
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(BackendEvent::ToastError(e.to_string()));
+                        }
+                    },
+                    Err(e) => {
+                        let _ =
+                            event_tx.send(BackendEvent::ToastError(format!("Copy failed: {e}")));
+                    }
+                }
             }
             DecodeTask::WarmNeighbor {
                 key,
@@ -516,8 +756,6 @@ impl ThumbPool {
         Self { state, workers }
     }
 
-    /// Replaces the pending queue with the latest visible filmstrip batch so fast scrolling
-    /// over thousands of photos never accumulates stale thumbnail work.
     fn replace_batch(&self, entries: Vec<FolderEntry>, size: ThumbnailSize) {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock();
@@ -576,16 +814,7 @@ impl Orchestrator {
             event_tx.clone(),
         ));
 
-        let resolved_target = initial_target.map(|p| fs::canonicalize(&p).unwrap_or(p));
-        let (target_dir, initial_file) = match &resolved_target {
-            Some(path) if path.is_dir() => (Some(path.clone()), None),
-            Some(path) if path.is_file() => (
-                path.parent().map(Path::to_path_buf),
-                Some(path.clone()),
-            ),
-            Some(path) => (path.parent().map(Path::to_path_buf), Some(path.clone())),
-            None => (None, None),
-        };
+        let (target_dir, initial_file) = split_target_path(initial_target);
 
         // Cold-start optimization: kick off P0 decode IMMEDIATELY before scanning folder or creating UI!
         if let Some(ref file) = initial_file {
@@ -638,6 +867,16 @@ impl Drop for Orchestrator {
     }
 }
 
+fn split_target_path(target: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
+    let resolved = target.map(|p| fs::canonicalize(&p).unwrap_or(p));
+    match resolved {
+        Some(path) if path.is_dir() => (Some(path), None),
+        Some(path) if path.is_file() => (path.parent().map(Path::to_path_buf), Some(path)),
+        Some(path) => (path.parent().map(Path::to_path_buf), Some(path)),
+        None => (None, None),
+    }
+}
+
 enum CoordMsg {
     Ui(UiCommand),
     FsChanged,
@@ -645,7 +884,7 @@ enum CoordMsg {
 
 #[allow(clippy::too_many_arguments)]
 fn run_coordinator(
-    target_dir: Option<PathBuf>,
+    mut target_dir: Option<PathBuf>,
     initial_file: Option<PathBuf>,
     initial_viewport_px: (u32, u32),
     initial_nav: u64,
@@ -662,45 +901,51 @@ fn run_coordinator(
 
     let mut entries: Vec<FolderEntry> = Vec::new();
     let mut active_index: Option<usize> = None;
+    let mut compare_key: Option<ImageKey> = None;
     let mut last_dir = 1_i32;
     let mut active_viewport = initial_viewport_px;
     let mut _watch_handle: Option<WatchHandle> = None;
 
-    if let Some(ref dir) = target_dir {
+    let bind_directory = |dir: &Path,
+                          focus_file: Option<&Path>,
+                          nav_gen: u64,
+                          submit_first: bool,
+                          dir_hint: i32,
+                          vp: (u32, u32),
+                          entries: &mut Vec<FolderEntry>,
+                          active_index: &mut Option<usize>,
+                          watch_handle: &mut Option<WatchHandle>| {
         if let Ok(list) = folder_source.list_directory(dir, SortOrder::NaturalNameAsc) {
-            active_index = match &initial_file {
-                Some(f) => list.iter().position(|e| &e.path == f),
+            *active_index = match focus_file {
+                Some(f) => list.iter().position(|e| e.path == f),
                 None => (!list.is_empty()).then_some(0),
             };
-            entries = list;
+            *entries = list;
             let _ = event_tx.send(BackendEvent::FolderLoaded {
                 entries: entries.clone(),
-                active_index,
+                active_index: *active_index,
             });
-
-            if initial_file.is_none()
-                && let Some(idx) = active_index
+            if submit_first
+                && let Some(idx) = *active_index
                 && let Some(entry) = entries.get(idx)
             {
                 pool.submit(
                     JobPriority::P0Critical,
                     DecodeTask::LoadActive {
                         key: entry.image_key(),
-                        nav_gen: initial_nav,
-                        viewport_px: active_viewport,
+                        nav_gen,
+                        viewport_px: vp,
                         transform: TransformState::default(),
                         high_quality: true,
                     },
                 );
             }
-
-            if let Some(idx) = active_index {
-                schedule_prefetch(&pool, &entries, idx, initial_nav, last_dir, active_viewport);
+            if let Some(idx) = *active_index {
+                schedule_prefetch(&pool, entries, idx, nav_gen, dir_hint, vp);
             }
         }
-
         let fs_tx_cb = fs_tx.clone();
-        _watch_handle = folder_source
+        *watch_handle = folder_source
             .watch_directory(
                 dir,
                 Box::new(move |FolderEvent::Changed| {
@@ -708,6 +953,20 @@ fn run_coordinator(
                 }),
             )
             .ok();
+    };
+
+    if let Some(dir) = target_dir.clone() {
+        bind_directory(
+            &dir,
+            initial_file.as_deref(),
+            initial_nav,
+            initial_file.is_none(),
+            last_dir,
+            active_viewport,
+            &mut entries,
+            &mut active_index,
+            &mut _watch_handle,
+        );
     }
 
     loop {
@@ -721,6 +980,39 @@ fn run_coordinator(
         };
 
         match msg {
+            CoordMsg::Ui(UiCommand::OpenPath(path)) => {
+                let (new_dir, new_file) = split_target_path(Some(path));
+                target_dir = new_dir.clone();
+                compare_key = None;
+                let new_gen = generations.next_nav();
+                if let Some(ref file) = new_file {
+                    let key = key_for_path(file);
+                    cache.set_pinned([key.clone()]);
+                    pool.submit(
+                        JobPriority::P0Critical,
+                        DecodeTask::LoadActive {
+                            key,
+                            nav_gen: new_gen,
+                            viewport_px: active_viewport,
+                            transform: TransformState::default(),
+                            high_quality: true,
+                        },
+                    );
+                }
+                if let Some(ref dir) = new_dir {
+                    bind_directory(
+                        dir,
+                        new_file.as_deref(),
+                        new_gen,
+                        new_file.is_none(),
+                        last_dir,
+                        active_viewport,
+                        &mut entries,
+                        &mut active_index,
+                        &mut _watch_handle,
+                    );
+                }
+            }
             CoordMsg::Ui(UiCommand::Navigate {
                 index,
                 nav_gen,
@@ -740,7 +1032,11 @@ fn run_coordinator(
                 if let Some(entry) = entries.get(index) {
                     active_index = Some(index);
                     let key = entry.image_key();
-                    cache.set_pinned([key.clone()]);
+                    let mut pins = vec![key.clone()];
+                    if let Some(ck) = &compare_key {
+                        pins.push(ck.clone());
+                    }
+                    cache.set_pinned(pins);
                     pool.submit(
                         JobPriority::P0Critical,
                         DecodeTask::LoadActive {
@@ -753,6 +1049,29 @@ fn run_coordinator(
                     );
                     schedule_prefetch(&pool, &entries, index, nav_gen, last_dir, viewport_px);
                 }
+            }
+            CoordMsg::Ui(UiCommand::LoadCompareB {
+                key,
+                compare_gen,
+                viewport_px,
+            }) => {
+                generations.set_compare(compare_gen);
+                compare_key = Some(key.clone());
+                let mut pins = vec![key.clone()];
+                if let Some(idx) = active_index
+                    && let Some(entry) = entries.get(idx)
+                {
+                    pins.push(entry.image_key());
+                }
+                cache.set_pinned(pins);
+                pool.submit(
+                    JobPriority::P0Critical,
+                    DecodeTask::LoadCompareB {
+                        key,
+                        compare_gen,
+                        viewport_px,
+                    },
+                );
             }
             CoordMsg::Ui(UiCommand::RequestViewportFrame {
                 key,
@@ -815,6 +1134,78 @@ fn run_coordinator(
             }
             CoordMsg::Ui(UiCommand::RequestThumbnails { entries, size }) => {
                 thumb_pool.replace_batch(entries, size);
+            }
+            CoordMsg::Ui(UiCommand::RequestInspectorData { key, nav_gen }) => {
+                generations.set_nav(nav_gen);
+                pool.submit(
+                    JobPriority::P2Metadata,
+                    DecodeTask::LoadInspector { key, nav_gen },
+                );
+            }
+            CoordMsg::Ui(UiCommand::SamplePixels {
+                key,
+                nav_gen,
+                sample_gen,
+                center_x,
+                center_y,
+                side,
+                transform,
+            }) => {
+                generations.set_nav(nav_gen);
+                generations.set_sample(sample_gen);
+                pool.submit(
+                    JobPriority::P1Interactive,
+                    DecodeTask::SamplePixels {
+                        key,
+                        nav_gen,
+                        sample_gen,
+                        center_x,
+                        center_y,
+                        side,
+                        transform,
+                    },
+                );
+            }
+            CoordMsg::Ui(UiCommand::ExportCrop {
+                key,
+                format,
+                quality,
+                crop,
+                transform,
+            }) => {
+                pool.submit(
+                    JobPriority::P1Interactive,
+                    DecodeTask::ExportCrop {
+                        key,
+                        format,
+                        quality,
+                        crop,
+                        transform,
+                    },
+                );
+            }
+            CoordMsg::Ui(UiCommand::CopyImageToClipboard { key, transform }) => {
+                pool.submit(
+                    JobPriority::P1Interactive,
+                    DecodeTask::CopyImageToClipboard { key, transform },
+                );
+            }
+            CoordMsg::Ui(UiCommand::CopyFileToClipboard { path }) => {
+                match interop.copy_to_clipboard(ClipboardPayload::FileUri(path)) {
+                    Ok(()) => {
+                        let _ = event_tx.send(BackendEvent::ToastInfo(
+                            "Copied file to clipboard".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = event_tx.send(BackendEvent::ToastError(e.to_string()));
+                    }
+                }
+            }
+            CoordMsg::Ui(UiCommand::RevealInFileManager { path }) => {
+                if let Err(e) = interop.reveal_in_file_manager(&path) {
+                    let _ = event_tx.send(BackendEvent::ToastError(e.to_string()));
+                }
             }
             CoordMsg::Ui(UiCommand::TrashCurrent { path }) => {
                 let filename = path
