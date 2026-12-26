@@ -17,7 +17,7 @@ use lumen_core::{
 
 use crate::atlas::{
     AtlasEntry, AtlasSlotKey, GpuAtlasRegistry, ThumbAtlasEntry, TileAtlasEntry, TileSlotKey,
-    frame_to_render_image, frames_to_render_image,
+    into_frames_render_image, into_render_image,
 };
 use crate::crop::{CropDrag, CropState};
 use crate::filmstrip::FilmstripState;
@@ -250,26 +250,23 @@ impl LumenViewer {
                 }
                 self.nav_gen = self.nav_gen.max(nav_gen);
 
-                let (render_image, anim_delays) = if let Some(ref seq) = animation_frames
-                    && seq.len() > 1
-                {
-                    let Some((ri, delays)) = frames_to_render_image(seq) else {
-                        return;
-                    };
-                    (ri, delays)
-                } else {
-                    let Some(ri) = frame_to_render_image(&frame) else {
-                        return;
-                    };
-                    (ri, Vec::new())
-                };
+                let frame_width = frame.width;
+                let frame_height = frame.height;
+                let frame_bytes = frame.byte_len();
 
-                let total_bytes = if let Some(ref seq) = animation_frames
+                let (render_image, anim_delays, total_bytes) = if let Some(seq) = animation_frames
                     && seq.len() > 1
                 {
-                    seq.iter().map(|f| f.byte_len()).sum()
+                    let seq_bytes: usize = seq.iter().map(|f| f.byte_len()).sum();
+                    let Some((ri, delays)) = into_frames_render_image(seq) else {
+                        return;
+                    };
+                    (ri, delays, seq_bytes)
                 } else {
-                    frame.byte_len()
+                    let Some(ri) = into_render_image(frame) else {
+                        return;
+                    };
+                    (ri, Vec::new(), frame_bytes)
                 };
 
                 let slot = AtlasSlotKey {
@@ -278,8 +275,8 @@ impl LumenViewer {
                 };
                 let entry = AtlasEntry {
                     image: render_image,
-                    frame_width: frame.width,
-                    frame_height: frame.height,
+                    frame_width,
+                    frame_height,
                     native_size,
                     format,
                     has_alpha,
@@ -303,7 +300,7 @@ impl LumenViewer {
                     transform,
                     atlas_entry: entry,
                 });
-                self.last_requested_tier1 = (frame.width, frame.height);
+                self.last_requested_tier1 = (frame_width, frame_height);
 
                 self.anim_frame_index = 0;
                 if anim_delays.len() > 1 {
@@ -341,7 +338,10 @@ impl LumenViewer {
                 if cmp.compare_gen != compare_gen {
                     return;
                 }
-                let Some(render_image) = frame_to_render_image(&frame) else {
+                let frame_width = frame.width;
+                let frame_height = frame.height;
+                let byte_len = frame.byte_len();
+                let Some(render_image) = into_render_image(frame) else {
                     return;
                 };
                 let slot = AtlasSlotKey {
@@ -350,8 +350,8 @@ impl LumenViewer {
                 };
                 let entry = AtlasEntry {
                     image: render_image,
-                    frame_width: frame.width,
-                    frame_height: frame.height,
+                    frame_width,
+                    frame_height,
                     native_size,
                     format,
                     has_alpha,
@@ -359,7 +359,7 @@ impl LumenViewer {
                     is_raw_preview: false,
                     color_space: color_space.clone(),
                     anim_delays: Vec::new(),
-                    byte_len: frame.byte_len(),
+                    byte_len,
                     last_used: 0,
                 };
                 self.atlas.insert(slot.clone(), entry.clone(), false);
@@ -393,7 +393,10 @@ impl LumenViewer {
                     return;
                 }
                 self.in_flight_tiles.remove(&coord);
-                let Some(render_image) = frame_to_render_image(&frame) else {
+                let width = frame.width;
+                let height = frame.height;
+                let byte_len = frame.byte_len();
+                let Some(render_image) = into_render_image(frame) else {
                     return;
                 };
                 let slot = TileSlotKey {
@@ -405,9 +408,9 @@ impl LumenViewer {
                     slot,
                     TileAtlasEntry {
                         image: render_image,
-                        width: frame.width,
-                        height: frame.height,
-                        byte_len: frame.byte_len(),
+                        width,
+                        height,
+                        byte_len,
                         last_used: 0,
                     },
                 );
@@ -424,14 +427,17 @@ impl LumenViewer {
                 is_raw_preview,
                 color_space,
             } => {
-                let Some(render_image) = frame_to_render_image(&frame) else {
+                let frame_width = frame.width;
+                let frame_height = frame.height;
+                let byte_len = frame.byte_len();
+                let Some(render_image) = into_render_image(frame) else {
                     return;
                 };
                 let slot = AtlasSlotKey { key, transform };
                 let entry = AtlasEntry {
                     image: render_image,
-                    frame_width: frame.width,
-                    frame_height: frame.height,
+                    frame_width,
+                    frame_height,
                     native_size,
                     format,
                     has_alpha,
@@ -439,23 +445,26 @@ impl LumenViewer {
                     is_raw_preview,
                     color_space,
                     anim_delays: Vec::new(),
-                    byte_len: frame.byte_len(),
+                    byte_len,
                     last_used: 0,
                 };
                 self.atlas.insert(slot, entry, false);
             }
             BackendEvent::ThumbnailReady { key, frame } => {
                 self.requested_thumbs.remove(&key);
-                let Some(image) = frame_to_render_image(&frame) else {
+                let width = frame.width;
+                let height = frame.height;
+                let byte_len = frame.byte_len();
+                let Some(image) = into_render_image(frame) else {
                     return;
                 };
                 self.atlas.insert_thumbnail(
                     key,
                     ThumbAtlasEntry {
                         image,
-                        width: frame.width,
-                        height: frame.height,
-                        byte_len: frame.byte_len(),
+                        width,
+                        height,
+                        byte_len,
                         last_used: 0,
                     },
                 );
@@ -513,6 +522,10 @@ impl LumenViewer {
                 self.anim_gen += 1;
                 self.atlas.clear_tiles();
                 self.in_flight_tiles.clear();
+                if !self.first_frame_reported {
+                    self.first_frame_reported = true;
+                    let _ = self.cmd_tx.send(UiCommand::FirstFramePresented);
+                }
                 cx.notify();
             }
             BackendEvent::Trashed { receipt, filename } => {
@@ -2728,13 +2741,16 @@ impl Render for LumenViewer {
             self.request_visible_thumbnails();
         }
 
-        if self.active_display.is_some()
-            && !self.first_frame_reported
-            && let Some(cb) = self.on_first_frame.take()
-        {
+        if self.active_display.is_some() && !self.first_frame_reported {
             self.first_frame_reported = true;
+            let cb = self.on_first_frame.take();
+            let cmd_tx = self.cmd_tx.clone();
             window.on_next_frame(move |window, cx| {
-                cb(window, cx);
+                if let Some(cb) = cb {
+                    cb(window, cx);
+                } else {
+                    let _ = cmd_tx.send(UiCommand::FirstFramePresented);
+                }
             });
         }
 

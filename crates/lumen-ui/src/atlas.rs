@@ -23,6 +23,14 @@ pub fn frame_to_render_image(frame: &DecodedFrame) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(frames)))
 }
 
+/// Moves a `DecodedFrame` into a GPUI `Arc<RenderImage>` without copying when uniquely owned.
+pub fn into_render_image(frame: DecodedFrame) -> Option<Arc<RenderImage>> {
+    let img_frame = into_image_frame(frame)?;
+    let mut frames: SmallVec<[ImageFrame; 1]> = SmallVec::new();
+    frames.push(img_frame);
+    Some(Arc::new(RenderImage::new(frames)))
+}
+
 /// Wraps multiple animation frames into a single multi-frame `Arc<RenderImage>` so
 /// `window.drop_image(...)` releases all frames atomically.
 pub fn frames_to_render_image(frames: &[DecodedFrame]) -> Option<(Arc<RenderImage>, Vec<Duration>)> {
@@ -39,6 +47,48 @@ pub fn frames_to_render_image(frames: &[DecodedFrame]) -> Option<(Arc<RenderImag
     Some((Arc::new(RenderImage::new(packed)), delays))
 }
 
+/// Moves multiple animation frames into a single multi-frame `Arc<RenderImage>` without copying
+/// uniquely owned buffers.
+pub fn into_frames_render_image(
+    frames: Vec<DecodedFrame>,
+) -> Option<(Arc<RenderImage>, Vec<Duration>)> {
+    if frames.is_empty() {
+        return None;
+    }
+    let mut packed: SmallVec<[ImageFrame; 1]> = SmallVec::with_capacity(frames.len());
+    let mut delays = Vec::with_capacity(frames.len());
+    for f in frames {
+        let delay = f.delay.unwrap_or(Duration::from_millis(100));
+        let img_frame = into_image_frame(f)?;
+        delays.push(delay);
+        packed.push(img_frame);
+    }
+    Some((Arc::new(RenderImage::new(packed)), delays))
+}
+
+fn into_image_frame(frame: DecodedFrame) -> Option<ImageFrame> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let expected = (frame.width as usize)
+        .checked_mul(frame.height as usize)?
+        .checked_mul(4)?;
+    if frame.pixels.len() != expected {
+        return None;
+    }
+
+    let mut bytes = Arc::try_unwrap(frame.pixels).unwrap_or_else(|arc| (*arc).clone());
+    if frame.format == PixelFormat::Rgba8 {
+        for px in bytes.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+    }
+
+    let buffer = RgbaImage::from_raw(frame.width, frame.height, bytes)?;
+    let delay = Delay::from_saturating_duration(frame.delay.unwrap_or(Duration::from_millis(100)));
+    Some(ImageFrame::from_parts(buffer, 0, 0, delay))
+}
+
 fn decoded_to_image_frame(frame: &DecodedFrame) -> Option<ImageFrame> {
     if frame.width == 0 || frame.height == 0 {
         return None;
@@ -50,7 +100,7 @@ fn decoded_to_image_frame(frame: &DecodedFrame) -> Option<ImageFrame> {
         return None;
     }
 
-    let mut bytes = frame.pixels.to_vec();
+    let mut bytes = (*frame.pixels).clone();
     if frame.format == PixelFormat::Rgba8 {
         for px in bytes.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
@@ -478,7 +528,7 @@ mod tests {
             width: w,
             height: h,
             format,
-            pixels: Arc::from([10, 20, 30, 255].repeat((w * h) as usize)),
+            pixels: Arc::new([10, 20, 30, 255].repeat((w * h) as usize)),
             delay: Some(Duration::from_millis(50)),
         }
     }

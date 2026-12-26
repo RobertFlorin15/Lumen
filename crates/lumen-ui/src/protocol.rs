@@ -83,6 +83,7 @@ pub enum UiCommand {
     UndoTrash {
         receipt: TrashReceipt,
     },
+    FirstFramePresented,
     ThemeChanged(ThemeKind),
 }
 
