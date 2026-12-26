@@ -98,7 +98,7 @@ cargo bench -p lumen-decode
 
 - **Fast-Start Architecture:** Launches the `P0Critical` decode job before initializing GPUI/Wayland/`wgpu`, pre-selects the active GPU with `VK_LOADER_DRIVERS_SELECT`, skips the discarded EGL probe when hardware Vulkan is available, and defers directory scanning, `inotify`, prefetching, and portal D-Bus until after Frame #1 is presented.
 - **Pure-Rust SIMD Codecs & ICC Color Management:**
-  - JPEG (`zune-jpeg` with reduced IDCT `1/8` / `1/4` / `1/2`), PNG/APNG (`zune-png` + `png`), WebP (`image-webp`), GIF (`gif`), BMP/ICO/TIFF/QOI/TGA (`image`).
+  - JPEG (`zune-jpeg` with reduced IDCT `1/8` / `1/4` / `1/2`), PNG/APNG (`zune-png` + `png`), WebP (`image-webp`), GIF (`gif`), multi-page TIFF (`tiff`), Radiance HDR & OpenEXR (ACES filmic tone-mapping), BMP/ICO/QOI/TGA (`image`).
   - Vector SVG/SVGZ (`resvg 0.51`) with crisp zoom-bucket re-rasterization, straight-alpha conversion, and lazy system fontdb loading (skipped on text-free SVGs).
   - JPEG XL (`jxl-oxide`), AVIF (`avif-parse` + `rav1d` zero-`nasm` + `yuv`, optional `avif-asm`), and Camera RAW (`rawler`: fast embedded JPEG preview + auto/on-demand full demosaic).
   - HEIC/HEIF via lazy runtime `dlopen("libheif.so.1")` with ISOBMFF brand sniffing, ICC profile extraction, and alpha support — zero startup cost when viewing other formats.
@@ -112,7 +112,7 @@ cargo bench -p lumen-decode
 - **Native Ubuntu / GNOME Integration:**
   - **Wayland Touchpad Gestures:** Two-finger pinch-to-zoom, smooth 2D panning when zoomed in, horizontal two-finger swipe prev/next in fit mode, and `Ctrl`+scroll zoom.
   - **Desktop Portals & Interop:** Native **FileChooser** (`Ctrl+O` Open / `Ctrl+Shift+S` Save As), **Wallpaper Portal** (`Ctrl+Shift+W`), **Print Portal** (`Ctrl+P`, pure-Rust PDF 1.4 generator), **Open With…** (`Shift+Enter`), XDG Trash 1.0 + instant Undo (`Ctrl+Z` / toast button), `org.freedesktop.FileManager1.ShowItems`, Mutter-safe adaptive Wayland/X11 clipboard bridge (`image/png`, `text/uri-list` / `x-special/gnome-copied-files`, text), and multi-file external drag-and-drop (`ExternalPaths`).
-  - **Zero-`tokio` D-Bus:** Built on `zbus 6` with `file://` URI decoding, multi-file CLI (`lumen a.jpg b.jpg --compare`), Flatpak `desktop-used-apps` sync, and `30` registered image MIME types (including `image/heic` and `image/heif`).
+  - **Zero-`tokio` D-Bus:** Built on `zbus 6` with `file://` URI decoding, multi-file CLI (`lumen a.jpg b.jpg --compare`), Flatpak `desktop-used-apps` sync, and `32` registered image MIME types (including `image/heic`, `image/heif`, `image/vnd.radiance`, and `image/x-exr`).
 
 ## Inspection, Comparison & Export Tools
 
@@ -124,12 +124,17 @@ Lumen ships built-in inspection and export workflows without leaving the viewer:
 - Arrow-key navigation seamlessly updates image **B** for rapid culling and before/after comparisons.
 
 ### EXIF Inspector & Live GPU Histogram (`I`)
-- Collapsible inspector panel displaying EXIF metadata alongside a live, GPU-painted **RGB / Luminance histogram**.
+- Collapsible inspector panel displaying extended EXIF metadata (exposure bias, metering, flash, WB, software, copyright, **GPS with OpenStreetMap link**, and collapsible raw tag browser) alongside a live, GPU-painted **RGB / Luminance histogram**.
 - Switch between **Linear** and **Logarithmic** scales with zero UI-thread stalling.
 
 ### Pixel Color Picker (`P`)
 - Floating `11×11` pixel loupe centered under the cursor with live color readouts in `#RRGGBB`, `rgb(...)`, and `hsl(...)`.
 - Click to copy hex to the clipboard, or `Shift+Click` to copy `rgb(...)`.
+
+### Screenshot Markup (`A`), Quick Crop (`Ctrl+E`) & Lossless Save (`Ctrl+S`)
+- Non-destructive **Screenshot Markup** mode (`A`) with **Arrow**, **Rect**, **Line**, **Highlight**, **Blur/Pixelate** redaction, and **Text** badges — undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`) and baked straight into `Ctrl+C` PNG clipboard copy and exported files.
+- **Permanent Save (`Ctrl+S`)**: losslessly patches JPEG EXIF Orientation (`0x0112`) without re-encoding DCT data (or exports a clean non-destructive copy for other formats / crops / markup).
+- **Photo Culling & Triage**: persistent XDG `user.xdg.tags` flags (`M` Pick, `X` Reject, `U` Unflag) and star ratings (`Alt+0`…`Alt+5`), live Grid filter (`All / Picked / Rejected / Rated`), and batch `Trash Rejected` / `Copy Picked`.
 
 ### Non-Destructive Quick Crop (`Ctrl+E`) & Native Print (`Ctrl+P`)
 - Non-destructive **Quick Crop** overlay with aspect presets and copy export in **PNG**, **JPEG**, or **WebP** with configurable quality (`Enter` to export copy).
@@ -158,7 +163,7 @@ cargo run --release -p lumen-app -- --compare ~/Pictures/a.jpg ~/Pictures/b.jpg
 # Install binary, .desktop (absolute Exec path), AppStream metainfo, and SVG icons to ~/.local
 ./scripts/install.sh
 
-# Register Lumen as the default viewer for 30 supported image MIME types
+# Register Lumen as the default viewer for 32 supported image MIME types
 ./scripts/install.sh --set-default
 
 # Uninstall
@@ -210,6 +215,9 @@ gpu_budget_mib = 128
 | Toggle Compare Mode (layout / swap A↔B) | `C` (`Tab` / `S`) |
 | Toggle EXIF + live GPU histogram | `I` |
 | Toggle Pixel Color Picker (copy hex / RGB) | `P` (`Click` / `Shift+Click`) |
+| Screenshot Markup (Arrow/Rect/Blur/Text) | `A` |
+| Save (lossless JPEG rotate / copy) | `Ctrl+S` |
+| Photo Culling (Pick / Reject / Unflag / Stars) | `M`, `X`, `U`, `Alt+0`…`Alt+5` |
 | Non-destructive Quick Crop / Export copy | `Ctrl+E` (`Enter`) |
 | Toggle pixel grid overlay (at zoom ≥ 400%) | `G` |
 | Play / pause & step animated frames | `Space`, `,`, `.` |

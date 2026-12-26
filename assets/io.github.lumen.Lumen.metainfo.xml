@@ -37,6 +37,11 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.0" date="2026-12-26">
+      <description>
+        <p>Screenshot Markup and Pro Photography release: non-destructive vector/blur/text annotations (Arrow, Rect, Line, Highlight, Blur, Text) baked into clipboard copy and export, lossless JPEG EXIF Orientation saving (Ctrl+S), extended EXIF with GPS OpenStreetMap links and raw tag browser, XDG xattr photo culling (Pick/Reject/Stars + batch trash/copy), animation speed and frame export, multi-page TIFF stepping, and Radiance HDR / OpenEXR ACES tone-mapping.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-26">
       <description>
         <p>Daily-driver GNOME release: native FileChooser (Open/Save As) and Wallpaper portals, Open With launcher, virtualized Grid Overview, Command Palette, Quick Jump, Shortcuts Cheat Sheet, Slideshow, live sort orders, multi-file CLI with --compare, transparency backdrop styles, and persistent ~/.config/lumen/config.toml.</p>
