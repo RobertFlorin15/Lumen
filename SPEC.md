@@ -60,7 +60,7 @@ lumen-app ──┬──► lumen-ui      ──► lumen-core
 | `gif` | `0.14` | Animated GIF decoder (Phase 2) |
 | `resvg` | `0.51` | Pure-Rust vector SVG re-rasterization at any zoom (Phase 2) |
 | `jxl-oxide` | `0.12` | Pure-Rust JPEG XL decoder (Phase 2) |
-| `avif-decode` | `3.0` | Pure-Rust AVIF decoder powered by `rav1d` (Phase 2) |
+| `avif-parse` + `rav1d` + `yuv` | `2.1` / `1.1` / `0.8` | Pure-Rust AVIF decoder (`default-features = false`, zero `nasm`; optional `avif-asm` feature) (Phase 2) |
 | `rawler` | `0.8` | Camera RAW embedded JPEG preview + full demosaic (Phase 2) |
 | `fast_image_resize` | `6.2` | SIMD `Lanczos3` / `CatmullRom` viewport scaling & thumbnailing |
 | `kamadak-exif` | `0.6` | Pure-Rust EXIF orientation & metadata parser |
@@ -193,11 +193,11 @@ GNOME Mutter does not expose `wlr-data-control` or `ext-data-control`. Therefore
 
 ## 8. Phased Roadmap
 
-1. **Phase 1 — MVP Ultra-Fast Viewer *(current milestone)*:**
+1. **Phase 1 — MVP Ultra-Fast Viewer *(completed)*:**
    Workspace bootstrap, GPL-3.0 license, `SPEC.md`, SIMD JPEG/PNG/WebP + fallback decoding, EXIF orientation, `fast_image_resize` Tier-1 BGRA8 frames, 384 MiB LRU cache + direction-aware prefetch + generation cancellation, `inotify` folder watcher, XDG Trash 1.0 + Undo toast, pure GPUI `0.3` frameless CSD window with 4 themes, 120 Hz zoom/pan, keyboard-first navigation.
-2. **Phase 2 — Filmstrip, Shared Thumbnails, Tier-2 Tiling, ICC & Extended Codecs:**
-   `512×512` tiling for > 16 MP / > 4096 px, pixel-grid overlay above 400%, ICC conversion (`moxcms`/`qcms`/`lcms2`), `gif`/APNG playback, `resvg` vector zooming, `jxl-oxide`, `avif-decode`/`rav1d`, `rawler` RAW preview + full demosaic, Freedesktop shared thumbnail cache (`~/.cache/thumbnails/{normal,large}`), virtualized 120 Hz filmstrip (`B`).
-3. **Phase 3 — Power-User Features:**
+2. **Phase 2 — Filmstrip, Shared Thumbnails, Tier-2 Tiling, ICC & Extended Codecs *(completed)*:**
+   `512×512` tiling for > 16 MP / > 4096 px, transform-aware inverse tile slicing, pixel-grid overlay above 400%, ICC conversion (`moxcms`/`qcms`/`lcms2`), `gif`/APNG/animated WebP playback, `resvg` vector zooming, `jxl-oxide`, pure-Rust `avif-parse` + `rav1d` + `yuv`, `rawler` RAW preview + full demosaic, Freedesktop shared thumbnail cache (`~/.cache/thumbnails/{normal,large}`), isolated 2-thread `ThumbPool`, virtualized 120 Hz filmstrip (`B`).
+3. **Phase 3 — Power-User Features *(next)*:**
    Compare mode (`C`, Side-by-Side & A|B split slider with synced pan/zoom), collapsible EXIF + live GPU-painted RGB/Luminance histogram (`I`), Pixel Color Picker (`P`, 11×11 loupe + `#RRGGBB`/`rgb(...)`), non-destructive quick crop & export copy (`Ctrl+E`), Wayland/X11 clipboard + drag-and-drop.
 4. **Phase 4 — Polish, Portal Sync, Packaging & Benchmarks vs GNOME Loupe:**
    Live `org.freedesktop.portal.Settings` sync via `zbus`, `io.github.lumen.Lumen.desktop` + AppStream metainfo + SVG icon + `xdg-mime` installer, reproducible benchmark suite comparing cold startup, arrow-key scrub throughput, decode speed (12–24 MP JPEG/PNG/WebP/RAW), and RSS/PSS against `/usr/bin/loupe`.
