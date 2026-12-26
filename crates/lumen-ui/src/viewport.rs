@@ -1,8 +1,12 @@
 use std::sync::Arc;
 
-use gpui::{Bounds, Corners, Pixels, RenderImage, Window, fill, point, px, rgba, size};
-use lumen_core::{AnnotationItem, AnnotationTool, PIXEL_GRID_MIN_ZOOM, PixelSamplePatch};
+use gpui::{Bounds, Corners, Hsla, Pixels, RenderImage, Window, fill, point, px, rgba, size};
+use lumen_core::{
+    AnnotationItem, AnnotationTool, DecodedFrame, PIXEL_GRID_MIN_ZOOM, PixelFormat,
+    PixelSamplePatch, blur_4ch_region, blur_radius_for_image,
+};
 
+use crate::atlas::into_render_image;
 use crate::theme::LumenTheme;
 
 /// A single visible Tier-2 tile positioned in viewport-local logical coordinates.
@@ -467,134 +471,381 @@ pub fn paint_loupe_grid(
     window.paint_quad(gpui::outline(target, theme.accent, gpui::BorderStyle::Solid));
 }
 
-/// Paints live GPU-quad previews of non-destructive Screenshot Markup annotations.
+/// Cached blurred GPU patch for a single live `AnnotationTool::Blur` region.
+#[derive(Clone)]
+pub struct BlurPatch {
+    pub image: Arc<RenderImage>,
+    /// Clamped rectangle in image pixel coordinates `(min_x, min_y, max_x, max_y)` matching `image`.
+    pub clamped_img_rect: (f32, f32, f32, f32),
+}
+
+/// Extracts, downscales (max 160 px long edge), blurs (3-pass separable box blur), and wraps a
+/// BGRA8 region from the resident Tier-1 frame into a GPUI `RenderImage` patch.
+pub fn build_blur_patch(
+    frame_bgra: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    effective_size: (u32, u32),
+    item: &AnnotationItem,
+) -> Option<BlurPatch> {
+    if frame_w == 0 || frame_h == 0 {
+        return None;
+    }
+    let expected = (frame_w as usize)
+        .checked_mul(frame_h as usize)?
+        .checked_mul(4)?;
+    if frame_bgra.len() < expected {
+        return None;
+    }
+
+    let ew = effective_size.0.max(1) as f32;
+    let eh = effective_size.1.max(1) as f32;
+    let cx0 = item.x0.min(item.x1).clamp(0.0, ew);
+    let cy0 = item.y0.min(item.y1).clamp(0.0, eh);
+    let cx1 = item.x0.max(item.x1).clamp(0.0, ew);
+    let cy1 = item.y0.max(item.y1).clamp(0.0, eh);
+    if cx1 - cx0 < 1.0 || cy1 - cy0 < 1.0 {
+        return None;
+    }
+
+    let sx0 = ((cx0 / ew) * frame_w as f32).floor().clamp(0.0, (frame_w - 1) as f32) as usize;
+    let sy0 = ((cy0 / eh) * frame_h as f32).floor().clamp(0.0, (frame_h - 1) as f32) as usize;
+    let sx1 = ((cx1 / ew) * frame_w as f32)
+        .ceil()
+        .clamp((sx0 + 1) as f32, frame_w as f32) as usize;
+    let sy1 = ((cy1 / eh) * frame_h as f32)
+        .ceil()
+        .clamp((sy0 + 1) as f32, frame_h as f32) as usize;
+    let roi_w = sx1.saturating_sub(sx0);
+    let roi_h = sy1.saturating_sub(sy0);
+    if roi_w == 0 || roi_h == 0 {
+        return None;
+    }
+
+    const MAX_PATCH_EDGE: usize = 160;
+    let (pw, ph) = if roi_w > MAX_PATCH_EDGE || roi_h > MAX_PATCH_EDGE {
+        let scale = (MAX_PATCH_EDGE as f32 / roi_w.max(roi_h) as f32).min(1.0);
+        (
+            ((roi_w as f32 * scale).round() as usize).max(1),
+            ((roi_h as f32 * scale).round() as usize).max(1),
+        )
+    } else {
+        (roi_w, roi_h)
+    };
+
+    let fw_usize = frame_w as usize;
+    let mut buf = vec![0u8; pw * ph * 4];
+    if pw == roi_w && ph == roi_h {
+        let row_bytes = roi_w * 4;
+        for y in 0..roi_h {
+            let src_off = ((sy0 + y) * fw_usize + sx0) * 4;
+            let dst_off = y * row_bytes;
+            buf[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&frame_bgra[src_off..src_off + row_bytes]);
+        }
+    } else {
+        for py in 0..ph {
+            let y0 = sy0 + py * roi_h / ph;
+            let y1 = (sy0 + (py + 1) * roi_h / ph).max(y0 + 1).min(sy1);
+            for px_x in 0..pw {
+                let x0 = sx0 + px_x * roi_w / pw;
+                let x1 = (sx0 + (px_x + 1) * roi_w / pw).max(x0 + 1).min(sx1);
+                let mut sum = [0u64; 4];
+                let mut count = 0u64;
+                for y in y0..y1 {
+                    let row = y * fw_usize * 4;
+                    for x in x0..x1 {
+                        let i = row + x * 4;
+                        sum[0] += frame_bgra[i] as u64;
+                        sum[1] += frame_bgra[i + 1] as u64;
+                        sum[2] += frame_bgra[i + 2] as u64;
+                        sum[3] += frame_bgra[i + 3] as u64;
+                        count += 1;
+                    }
+                }
+                let di = (py * pw + px_x) * 4;
+                if let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
+                    sum[0].checked_div(count),
+                    sum[1].checked_div(count),
+                    sum[2].checked_div(count),
+                    sum[3].checked_div(count),
+                ) {
+                    buf[di] = b0 as u8;
+                    buf[di + 1] = b1 as u8;
+                    buf[di + 2] = b2 as u8;
+                    buf[di + 3] = b3 as u8;
+                }
+            }
+        }
+    }
+
+    let radius_img = blur_radius_for_image(item.stroke_px, effective_size.0, effective_size.1);
+    let r_patch = ((radius_img * (pw as f32 / (cx1 - cx0).max(1.0))).round() as u32).clamp(2, 48);
+    blur_4ch_region(&mut buf, pw as u32, ph as u32, 0, 0, pw as u32, ph as u32, r_patch);
+
+    let image = into_render_image(DecodedFrame {
+        width: pw as u32,
+        height: ph as u32,
+        format: PixelFormat::Bgra8,
+        pixels: Arc::new(buf),
+        delay: None,
+    })?;
+
+    Some(BlurPatch {
+        image,
+        clamped_img_rect: (cx0, cy0, cx1, cy1),
+    })
+}
+
+/// Paints live GPU previews of non-destructive Screenshot Markup annotations, real blurred
+/// region patches, and crisp selection/resize handles when Markup mode is active.
 /// `Text` badges are rendered as crisp GPUI `div` overlays on top of the canvas.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_annotations(
     window: &mut Window,
     viewport_bounds: Bounds<Pixels>,
     image_rect_local: (f32, f32, f32, f32),
     effective_size: (u32, u32),
     items: &[AnnotationItem],
+    blur_patches: &[Option<BlurPatch>],
     draft: Option<&AnnotationItem>,
+    draft_blur: Option<&BlurPatch>,
+    annotate_active: bool,
+    selected_index: Option<usize>,
+    accent: Hsla,
 ) {
     let (ew, eh) = (effective_size.0.max(1) as f32, effective_size.1.max(1) as f32);
     let sx = image_rect_local.2 / ew;
     let sy = image_rect_local.3 / eh;
     let ox = viewport_bounds.origin.x.as_f32() + image_rect_local.0;
     let oy = viewport_bounds.origin.y.as_f32() + image_rect_local.1;
+    let image_bounds = Bounds::new(
+        point(px(ox), px(oy)),
+        size(px(image_rect_local.2), px(image_rect_local.3)),
+    );
+    let image_clip = viewport_bounds.intersect(&image_bounds);
 
     let to_screen = |ix: f32, iy: f32| (ox + ix * sx, oy + iy * sy);
 
-    let paint_one = |window: &mut Window, item: &AnnotationItem| {
-        let (x0, y0) = to_screen(item.x0, item.y0);
-        let (x1, y1) = to_screen(item.x1, item.y1);
-        let col = rgba(item.color.hex_u32());
-        let stroke = (item.stroke_px * sx.max(0.5)).clamp(1.5, 16.0);
+    let paint_handle = |window: &mut Window, hx: f32, hy: f32| {
+        let hs = 9.0_f32;
+        let hh = hs * 0.5;
+        window.paint_quad(gpui::quad(
+            Bounds::new(point(px(hx - hh), px(hy - hh)), size(px(hs), px(hs))),
+            Corners::all(px(2.0)),
+            rgba(0xFFFFFFF2),
+            gpui::Edges::all(px(1.5)),
+            accent,
+            gpui::BorderStyle::Solid,
+        ));
+    };
 
-        match item.tool {
-            AnnotationTool::Blur => {
-                let lx = x0.min(x1);
-                let ty = y0.min(y1);
-                let w = (x1 - x0).abs().max(2.0);
-                let h = (y1 - y0).abs().max(2.0);
-                let b = Bounds::new(point(px(lx), px(ty)), size(px(w), px(h)));
-                let cell = 10.0_f32;
-                let cols = (w / cell).ceil().min(48.0) as usize;
-                let rows = (h / cell).ceil().min(48.0) as usize;
-                let cw = w / cols.max(1) as f32;
-                let ch = h / rows.max(1) as f32;
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let tone = if (r + c) & 1 == 0 {
-                            rgba(0x1E293BD8)
+    let paint_one =
+        |window: &mut Window, item: &AnnotationItem, blur_patch: Option<&BlurPatch>, is_selected: bool| {
+            let (x0, y0) = to_screen(item.x0, item.y0);
+            let (x1, y1) = to_screen(item.x1, item.y1);
+            let col = rgba(item.color.hex_u32());
+            let stroke = (item.stroke_px * sx.max(0.5)).clamp(1.5, 16.0);
+
+            match item.tool {
+                AnnotationTool::Blur => {
+                    let lx = x0.min(x1);
+                    let ty = y0.min(y1);
+                    let w = (x1 - x0).abs().max(2.0);
+                    let h = (y1 - y0).abs().max(2.0);
+                    if let Some(patch) = blur_patch {
+                        let (cx0, cy0, cx1, cy1) = patch.clamped_img_rect;
+                        let (px0, py0) = to_screen(cx0, cy0);
+                        let (px1, py1) = to_screen(cx1, cy1);
+                        let patch_bounds = Bounds::new(
+                            point(px(px0), px(py0)),
+                            size(px((px1 - px0).max(1.0)), px((py1 - py0).max(1.0))),
+                        );
+                        if image_clip.size.width > Pixels::ZERO
+                            && image_clip.size.height > Pixels::ZERO
+                        {
+                            let _ = window.paint_image(
+                                image_clip,
+                                patch_bounds,
+                                Corners::default(),
+                                patch.image.clone(),
+                                0,
+                                false,
+                            );
+                        }
+                    }
+                    if annotate_active {
+                        let b = Bounds::new(point(px(lx), px(ty)), size(px(w), px(h)));
+                        let outline_color = if is_selected {
+                            accent
                         } else {
-                            rgba(0x334155D8)
+                            rgba(0xFFFFFF66).into()
                         };
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(lx + c as f32 * cw), px(ty + r as f32 * ch)),
-                                size(px(cw + 0.5), px(ch + 0.5)),
-                            ),
-                            tone,
+                        window.paint_quad(gpui::outline(b, outline_color, gpui::BorderStyle::Solid));
+                    }
+                }
+                AnnotationTool::Highlight => {
+                    let lx = x0.min(x1);
+                    let ty = y0.min(y1);
+                    let w = (x1 - x0).abs().max(2.0);
+                    let h = (y1 - y0).abs().max(2.0);
+                    let hi = rgba((item.color.hex_u32() & 0xFFFFFF00) | 0x5C);
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(lx), px(ty)), size(px(w), px(h))),
+                        hi,
+                    ));
+                    if annotate_active && is_selected {
+                        window.paint_quad(gpui::outline(
+                            Bounds::new(point(px(lx), px(ty)), size(px(w), px(h))),
+                            accent,
+                            gpui::BorderStyle::Solid,
                         ));
                     }
                 }
-                window.paint_quad(gpui::outline(b, rgba(0x94A3B8CC), gpui::BorderStyle::Dashed));
-            }
-            AnnotationTool::Highlight => {
-                let lx = x0.min(x1);
-                let ty = y0.min(y1);
-                let w = (x1 - x0).abs().max(2.0);
-                let h = (y1 - y0).abs().max(2.0);
-                let hi = rgba((item.color.hex_u32() & 0xFFFFFF00) | 0x5C);
-                window.paint_quad(fill(
-                    Bounds::new(point(px(lx), px(ty)), size(px(w), px(h))),
-                    hi,
-                ));
-            }
-            AnnotationTool::Rect => {
-                let lx = x0.min(x1);
-                let ty = y0.min(y1);
-                let w = (x1 - x0).abs().max(2.0);
-                let h = (y1 - y0).abs().max(2.0);
-                let t = stroke.min(w * 0.5).min(h * 0.5);
-                window.paint_quad(fill(Bounds::new(point(px(lx), px(ty)), size(px(w), px(t))), col));
-                window.paint_quad(fill(
-                    Bounds::new(point(px(lx), px(ty + h - t)), size(px(w), px(t))),
-                    col,
-                ));
-                window.paint_quad(fill(Bounds::new(point(px(lx), px(ty)), size(px(t), px(h))), col));
-                window.paint_quad(fill(
-                    Bounds::new(point(px(lx + w - t), px(ty)), size(px(t), px(h))),
-                    col,
-                ));
-            }
-            AnnotationTool::Line | AnnotationTool::Arrow => {
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let len = (dx * dx + dy * dy).sqrt();
-                let steps = ((len / (stroke * 0.45).max(1.5)).ceil() as usize).clamp(1, 220);
-                let dot = stroke.max(2.0);
-                for i in 0..=steps {
-                    let frac = i as f32 / steps as f32;
-                    let cx = x0 + dx * frac - dot * 0.5;
-                    let cy = y0 + dy * frac - dot * 0.5;
+                AnnotationTool::Rect => {
+                    let lx = x0.min(x1);
+                    let ty = y0.min(y1);
+                    let w = (x1 - x0).abs().max(2.0);
+                    let h = (y1 - y0).abs().max(2.0);
+                    let t = stroke.min(w * 0.5).min(h * 0.5);
                     window.paint_quad(fill(
-                        Bounds::new(point(px(cx), px(cy)), size(px(dot), px(dot))),
+                        Bounds::new(point(px(lx), px(ty)), size(px(w), px(t))),
                         col,
                     ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(lx), px(ty + h - t)), size(px(w), px(t))),
+                        col,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(lx), px(ty)), size(px(t), px(h))),
+                        col,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(lx + w - t), px(ty)), size(px(t), px(h))),
+                        col,
+                    ));
+                    if annotate_active && is_selected {
+                        window.paint_quad(gpui::outline(
+                            Bounds::new(
+                                point(px(lx - 2.0), px(ty - 2.0)),
+                                size(px(w + 4.0), px(h + 4.0)),
+                            ),
+                            accent,
+                            gpui::BorderStyle::Dashed,
+                        ));
+                    }
                 }
-                if item.tool == AnnotationTool::Arrow && len >= 6.0 {
-                    let ux = dx / len;
-                    let uy = dy / len;
-                    let px_n = -uy;
-                    let py_n = ux;
-                    let hlen = (stroke * 4.0).clamp(12.0, 32.0).min(len * 0.65);
-                    let hw = hlen * 0.48;
-                    for tip_side in [1.0_f32, -1.0] {
-                        let ex = x1 - ux * hlen + px_n * hw * tip_side;
-                        let ey = y1 - uy * hlen + py_n * hw * tip_side;
-                        let wsteps = 12usize;
-                        for i in 0..=wsteps {
-                            let f = i as f32 / wsteps as f32;
-                            let cx = x1 + (ex - x1) * f - dot * 0.5;
-                            let cy = y1 + (ey - y1) * f - dot * 0.5;
-                            window.paint_quad(fill(
-                                Bounds::new(point(px(cx), px(cy)), size(px(dot), px(dot))),
-                                col,
-                            ));
+                AnnotationTool::Line | AnnotationTool::Arrow => {
+                    let dx = x1 - x0;
+                    let dy = y1 - y0;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    let steps = ((len / (stroke * 0.45).max(1.5)).ceil() as usize).clamp(1, 220);
+                    let dot = stroke.max(2.0);
+                    for i in 0..=steps {
+                        let frac = i as f32 / steps as f32;
+                        let cx = x0 + dx * frac - dot * 0.5;
+                        let cy = y0 + dy * frac - dot * 0.5;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(cx), px(cy)), size(px(dot), px(dot))),
+                            col,
+                        ));
+                    }
+                    if item.tool == AnnotationTool::Arrow && len >= 6.0 {
+                        let ux = dx / len;
+                        let uy = dy / len;
+                        let px_n = -uy;
+                        let py_n = ux;
+                        let hlen = (stroke * 4.0).clamp(12.0, 32.0).min(len * 0.65);
+                        let hw = hlen * 0.48;
+                        for tip_side in [1.0_f32, -1.0] {
+                            let ex = x1 - ux * hlen + px_n * hw * tip_side;
+                            let ey = y1 - uy * hlen + py_n * hw * tip_side;
+                            let wsteps = 12usize;
+                            for i in 0..=wsteps {
+                                let f = i as f32 / wsteps as f32;
+                                let cx = x1 + (ex - x1) * f - dot * 0.5;
+                                let cy = y1 + (ey - y1) * f - dot * 0.5;
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(cx), px(cy)), size(px(dot), px(dot))),
+                                    col,
+                                ));
+                            }
                         }
                     }
                 }
+                AnnotationTool::Text => {}
             }
-            AnnotationTool::Text => {}
-        }
-    };
 
-    for item in items {
-        paint_one(window, item);
+            if annotate_active && is_selected {
+                match item.tool {
+                    AnnotationTool::Arrow | AnnotationTool::Line => {
+                        paint_handle(window, x0, y0);
+                        paint_handle(window, x1, y1);
+                    }
+                    AnnotationTool::Rect | AnnotationTool::Highlight | AnnotationTool::Blur => {
+                        let lx = x0.min(x1);
+                        let ty = y0.min(y1);
+                        let rx = x0.max(x1);
+                        let by = y0.max(y1);
+                        paint_handle(window, lx, ty);
+                        paint_handle(window, rx, ty);
+                        paint_handle(window, lx, by);
+                        paint_handle(window, rx, by);
+                    }
+                    AnnotationTool::Text => {}
+                }
+            }
+        };
+
+    for (idx, item) in items.iter().enumerate() {
+        let bp = blur_patches.get(idx).and_then(Option::as_ref);
+        let is_selected = selected_index == Some(idx);
+        paint_one(window, item, bp, is_selected);
     }
     if let Some(d) = draft {
-        paint_one(window, d);
+        paint_one(window, d, draft_blur, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_core::AnnotationColor;
+
+    #[test]
+    fn build_blur_patch_clamps_bounds_and_blurs_pixels() {
+        let (fw, fh) = (32u32, 32u32);
+        let mut frame = vec![255u8; (fw * fh * 4) as usize];
+        for y in 0..fh {
+            for x in 0..fw {
+                let v = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                let i = ((y * fw + x) * 4) as usize;
+                frame[i] = v;
+                frame[i + 1] = v;
+                frame[i + 2] = v;
+                frame[i + 3] = 255;
+            }
+        }
+        let item = AnnotationItem {
+            tool: AnnotationTool::Blur,
+            x0: -10.0,
+            y0: 4.0,
+            x1: 24.0,
+            y1: 40.0,
+            color: AnnotationColor::Red,
+            stroke_px: 4.0,
+            text: String::new(),
+        };
+        let patch = build_blur_patch(&frame, fw, fh, (32, 32), &item).expect("valid patch");
+        assert_eq!(patch.clamped_img_rect, (0.0, 4.0, 24.0, 32.0));
+        let bytes = patch.image.as_bytes(0).expect("render image bytes");
+        assert_eq!(bytes.len(), 24 * 28 * 4);
+        // Interior pixel should be smoothed around ~127 instead of alternating 0/255.
+        let mid = (14 * 24 + 12) * 4;
+        assert!(
+            (90..=165).contains(&bytes[mid]),
+            "expected blurred patch pixel, got {}",
+            bytes[mid]
+        );
     }
 }

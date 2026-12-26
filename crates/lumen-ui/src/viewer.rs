@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flume::Sender;
@@ -7,7 +8,7 @@ use gpui::{
     App, Bounds, BoxShadow, ClipboardItem, Context, Corners, CursorStyle, Decorations,
     ExternalPaths, FocusHandle, Focusable, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PinchEvent, Pixels, Point, Render, ResizeEdge, ScrollDelta, ScrollEvent, Size,
+    PinchEvent, Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta, ScrollEvent, Size,
     StatefulInteractiveElement, Styled, TouchPhase, Window, canvas, div, point,
     prelude::FluentBuilder, px, size, transparent_black,
 };
@@ -19,7 +20,7 @@ use lumen_core::{
     TrashReceipt, ViewportCamera,
 };
 
-use crate::annotate::AnnotateState;
+use crate::annotate::{AnnotateDrag, AnnotateState};
 use crate::atlas::{
     AtlasEntry, AtlasSlotKey, GpuAtlasRegistry, ThumbAtlasEntry, TileAtlasEntry, TileSlotKey,
     into_frames_render_image, into_render_image,
@@ -34,9 +35,11 @@ use crate::palette::{
 use crate::protocol::{BackendEvent, UiCommand};
 use crate::theme::{LumenTheme, ThemeKind};
 use crate::viewport::{
-    CompareDraw, PaintTile, paint_active_image, paint_annotations, paint_compare_side_by_side,
-    paint_compare_split_slider, paint_crop_overlay, paint_loupe_grid,
+    BlurPatch, CompareDraw, PaintTile, build_blur_patch, paint_active_image, paint_annotations,
+    paint_compare_side_by_side, paint_compare_split_slider, paint_crop_overlay, paint_loupe_grid,
 };
+
+type BlurCacheKey = (usize, usize, i32, i32, i32, i32, i32);
 
 const HUD_AUTO_HIDE_AFTER: Duration = Duration::from_millis(2600);
 const TOAST_AUTO_HIDE_AFTER: Duration = Duration::from_secs(5);
@@ -152,6 +155,8 @@ pub struct LumenViewer {
     anim_speed: f32,
     detected_qr: Option<(ImageKey, Vec<QrPayload>)>,
     qr_dismissed_key: Option<ImageKey>,
+    blur_patch_cache: HashMap<BlurCacheKey, BlurPatch>,
+    blur_pending_drops: Vec<Arc<RenderImage>>,
 }
 
 impl LumenViewer {
@@ -234,6 +239,8 @@ impl LumenViewer {
             anim_speed: 1.0,
             detected_qr: None,
             qr_dismissed_key: None,
+            blur_patch_cache: HashMap::new(),
+            blur_pending_drops: Vec::new(),
         }
     }
 
@@ -942,8 +949,8 @@ impl LumenViewer {
         self.in_flight_tiles.clear();
         self.atlas.clear_tiles();
         self.crop.cancel();
-        self.annotate.clear();
-        self.annotate.active = false;
+        self.annotate.reset_for_new_image();
+        self.drain_blur_cache();
         self.picker_last_pixel = None;
         self.picker_patch = None;
         self.inspector_requested_key = None;
@@ -1223,6 +1230,78 @@ impl LumenViewer {
         });
     }
 
+    fn drain_blur_cache(&mut self) {
+        for (_, patch) in self.blur_patch_cache.drain() {
+            self.blur_pending_drops.push(patch.image);
+        }
+    }
+
+    fn build_or_get_blur_patches(
+        &mut self,
+        items: &[AnnotationItem],
+        draft: Option<&AnnotationItem>,
+        frame_index: usize,
+        effective_size: Option<(u32, u32)>,
+    ) -> (Vec<Option<BlurPatch>>, Option<BlurPatch>) {
+        let (Some(d), Some(eff)) = (self.active_display.as_ref(), effective_size) else {
+            return (vec![None; items.len()], None);
+        };
+        let safe_frame = frame_index.min(d.atlas_entry.image.frame_count().saturating_sub(1));
+        let img_ptr = Arc::as_ptr(&d.atlas_entry.image) as usize;
+        let fw = d.atlas_entry.frame_width;
+        let fh = d.atlas_entry.frame_height;
+        let frame_bytes = d.atlas_entry.image.as_bytes(safe_frame);
+
+        let key_for = |it: &AnnotationItem| -> BlurCacheKey {
+            let min_x = it.x0.min(it.x1);
+            let min_y = it.y0.min(it.y1);
+            let max_x = it.x0.max(it.x1);
+            let max_y = it.y0.max(it.y1);
+            (
+                img_ptr,
+                safe_frame,
+                (min_x * 10.0).round() as i32,
+                (min_y * 10.0).round() as i32,
+                (max_x * 10.0).round() as i32,
+                (max_y * 10.0).round() as i32,
+                (it.stroke_px * 10.0).round() as i32,
+            )
+        };
+
+        let mut used_keys: HashSet<BlurCacheKey> = HashSet::new();
+        let mut resolve_one = |it: &AnnotationItem| -> Option<BlurPatch> {
+            if it.tool != AnnotationTool::Blur {
+                return None;
+            }
+            let k = key_for(it);
+            used_keys.insert(k);
+            if let Some(existing) = self.blur_patch_cache.get(&k) {
+                return Some(existing.clone());
+            }
+            let bytes = frame_bytes?;
+            let patch = build_blur_patch(bytes, fw, fh, eff, it)?;
+            self.blur_patch_cache.insert(k, patch.clone());
+            Some(patch)
+        };
+
+        let patches: Vec<Option<BlurPatch>> = items.iter().map(&mut resolve_one).collect();
+        let draft_patch = draft.and_then(resolve_one);
+
+        let stale: Vec<BlurCacheKey> = self
+            .blur_patch_cache
+            .keys()
+            .filter(|k| !used_keys.contains(*k))
+            .copied()
+            .collect();
+        for k in stale {
+            if let Some(removed) = self.blur_patch_cache.remove(&k) {
+                self.blur_pending_drops.push(removed.image);
+            }
+        }
+
+        (patches, draft_patch)
+    }
+
     fn toggle_annotate(&mut self, cx: &mut Context<Self>) {
         self.annotate.active = !self.annotate.active;
         if self.annotate.active {
@@ -1236,7 +1315,10 @@ impl LumenViewer {
             }
         } else {
             self.annotate.draft = None;
+            self.annotate.drag = None;
+            self.annotate.selected = None;
             self.annotate.editing_text = None;
+            self.annotate.select_mode = false;
         }
         cx.notify();
     }
@@ -2020,16 +2102,7 @@ impl LumenViewer {
         {
             match key {
                 "escape" | "enter" => {
-                    if self
-                        .annotate
-                        .items
-                        .get(idx)
-                        .is_some_and(|it| it.text.trim().is_empty())
-                        && idx < self.annotate.items.len()
-                    {
-                        self.annotate.items.remove(idx);
-                    }
-                    self.annotate.editing_text = None;
+                    self.annotate.finish_text_edit();
                     cx.notify();
                 }
                 "backspace" => {
@@ -2056,6 +2129,39 @@ impl LumenViewer {
                 _ => {}
             }
             return;
+        }
+
+        // 1c. Selected annotation delete / arrow nudge in Markup mode (before Trash / navigation).
+        if self.annotate.active && self.annotate.selected.is_some() && !ctrl && !alt {
+            let step = if shift { 10.0 } else { 2.0 };
+            match key {
+                "delete" | "backspace" => {
+                    self.annotate.delete_selected();
+                    cx.notify();
+                    return;
+                }
+                "left" => {
+                    self.annotate.nudge_selected(-step, 0.0);
+                    cx.notify();
+                    return;
+                }
+                "right" => {
+                    self.annotate.nudge_selected(step, 0.0);
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.annotate.nudge_selected(0.0, -step);
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.annotate.nudge_selected(0.0, step);
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         // 2. Global overlay/file shortcuts (always work, including in Grid Overview).
@@ -2214,7 +2320,7 @@ impl LumenViewer {
                 cx.notify();
             }
             (true, false, "z") => {
-                if self.annotate.active && self.annotate.has_items() {
+                if self.annotate.active && self.annotate.can_undo() {
                     self.annotate.undo();
                 } else {
                     self.trigger_undo_trash();
@@ -2272,10 +2378,17 @@ impl LumenViewer {
             }
             (_, _, "escape") => {
                 if self.annotate.active {
-                    self.annotate.active = false;
-                    self.annotate.draft = None;
-                    self.annotate.editing_text = None;
-                    cx.notify();
+                    if self.annotate.selected.is_some() || self.annotate.drag.is_some() {
+                        self.annotate.selected = None;
+                        self.annotate.drag = None;
+                        cx.notify();
+                    } else {
+                        self.annotate.active = false;
+                        self.annotate.select_mode = false;
+                        self.annotate.draft = None;
+                        self.annotate.editing_text = None;
+                        cx.notify();
+                    }
                 } else if self.slideshow_active {
                     self.stop_slideshow();
                     cx.notify();
@@ -3810,6 +3923,8 @@ impl LumenViewer {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let active_tool = self.annotate.tool;
+        let select_mode = self.annotate.select_mode;
+        let has_selection = self.annotate.selected.is_some();
         let active_color = self.annotate.color;
         let stroke_label = self.annotate.stroke_label();
         let right_reserve = if self.inspector_visible {
@@ -3838,8 +3953,34 @@ impl LumenViewer {
                     .border_1()
                     .border_color(theme.border)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("ann-tool-move")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .text_xs()
+                            .cursor_pointer()
+                            .bg(if select_mode {
+                                theme.accent
+                            } else {
+                                theme.surface_solid
+                            })
+                            .text_color(if select_mode {
+                                theme.accent_text
+                            } else {
+                                theme.text_primary
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.annotate.finish_text_edit();
+                                this.annotate.select_mode = true;
+                                cx.notify();
+                            }))
+                            .child("Move"),
+                    )
                     .children(AnnotationTool::ALL.into_iter().map(|tool| {
-                        let sel = tool == active_tool;
+                        let sel = !select_mode && tool == active_tool;
                         div()
                             .id(("ann-tool", tool as usize))
                             .px(px(7.0))
@@ -3859,8 +4000,9 @@ impl LumenViewer {
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.annotate.finish_text_edit();
+                                this.annotate.select_mode = false;
                                 this.annotate.tool = tool;
-                                this.annotate.editing_text = None;
                                 cx.notify();
                             }))
                             .child(tool.label())
@@ -3883,7 +4025,7 @@ impl LumenViewer {
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.annotate.color = col;
+                                this.annotate.apply_color(col);
                                 cx.notify();
                             }))
                     }))
@@ -3896,6 +4038,17 @@ impl LumenViewer {
                             cx.notify();
                         }),
                     ))
+                    .when(has_selection, |el| {
+                        el.child(self.hud_pill_button(
+                            "ann-delete-btn",
+                            "Del",
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.annotate.delete_selected();
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .child(self.hud_divider(theme))
                     .child(self.hud_pill_button(
                         "ann-undo-btn",
@@ -5159,6 +5312,9 @@ impl Render for LumenViewer {
         window.set_client_inset(inset);
 
         self.atlas.flush_drops(window);
+        for img in self.blur_pending_drops.drain(..) {
+            let _ = window.drop_image(img);
+        }
 
         let win_size = window.viewport_size();
         let scale_factor = window.scale_factor();
@@ -5261,10 +5417,29 @@ impl Render for LumenViewer {
 
         let annotate_items = self.annotate.items.clone();
         let annotate_draft = self.annotate.draft.clone();
+        let annotate_active = self.annotate.active;
+        let annotate_selected = self.annotate.selected;
         let annotate_eff = self
             .active_display
             .as_ref()
             .map(|d| self.camera.effective_image_size(d.native_size));
+        let (annotate_blur_patches, annotate_draft_blur) = if annotate_items
+            .iter()
+            .any(|it| it.tool == AnnotationTool::Blur)
+            || annotate_draft
+                .as_ref()
+                .is_some_and(|d| d.tool == AnnotationTool::Blur)
+            || !self.blur_patch_cache.is_empty()
+        {
+            self.build_or_get_blur_patches(
+                &annotate_items,
+                annotate_draft.as_ref(),
+                frame_index,
+                annotate_eff,
+            )
+        } else {
+            (Vec::new(), None)
+        };
 
         let viewport_canvas = canvas(
             |bounds, _window, _cx| bounds,
@@ -5312,7 +5487,12 @@ impl Render for LumenViewer {
                             rect,
                             eff,
                             &annotate_items,
+                            &annotate_blur_patches,
                             annotate_draft.as_ref(),
+                            annotate_draft_blur.as_ref(),
+                            annotate_active,
+                            annotate_selected,
+                            theme.accent.into(),
                         );
                     }
                 }
@@ -5412,20 +5592,40 @@ impl Render for LumenViewer {
                     return;
                 }
                 if this.annotate.active
-                    && let Some(mut draft) = this.annotate.draft.take()
                     && let Some(d) = &this.active_display
                 {
-                    let (ix, iy) = this.camera.cursor_to_image_pixel_unclamped(
-                        local,
-                        this.last_viewport_logical,
-                        this.last_scale_factor,
-                        d.native_size,
-                    );
-                    draft.x1 = ix;
-                    draft.y1 = iy;
-                    this.annotate.draft = Some(draft);
-                    cx.notify();
-                    return;
+                    if let Some(mut drag) = this.annotate.drag.take() {
+                        let (ix, iy) = this.camera.cursor_to_image_pixel_unclamped(
+                            local,
+                            this.last_viewport_logical,
+                            this.last_scale_factor,
+                            d.native_size,
+                        );
+                        let dx = ix - drag.start_cursor_img.0;
+                        let dy = iy - drag.start_cursor_img.1;
+                        if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                            drag.moved = true;
+                        }
+                        if let Some(slot) = this.annotate.items.get_mut(drag.index) {
+                            *slot = AnnotateState::apply_drag(&drag.start_item, drag.handle, dx, dy);
+                        }
+                        this.annotate.drag = Some(drag);
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(mut draft) = this.annotate.draft.take() {
+                        let (ix, iy) = this.camera.cursor_to_image_pixel_unclamped(
+                            local,
+                            this.last_viewport_logical,
+                            this.last_scale_factor,
+                            d.native_size,
+                        );
+                        draft.x1 = ix;
+                        draft.y1 = iy;
+                        this.annotate.draft = Some(draft);
+                        cx.notify();
+                        return;
+                    }
                 }
                 if this.picker_active {
                     this.maybe_sample_color_at(local);
@@ -5494,6 +5694,50 @@ impl Render for LumenViewer {
                             this.last_scale_factor,
                             d.native_size,
                         );
+                        this.annotate.finish_text_edit();
+                        let (ew, eh) = this.camera.effective_image_size(d.native_size);
+                        let img_rect = this.camera.image_rect_logical(
+                            this.last_viewport_logical,
+                            this.last_scale_factor,
+                            d.native_size,
+                        );
+                        let sx = img_rect.2 / ew.max(1) as f32;
+                        let sy = img_rect.3 / eh.max(1) as f32;
+                        let tol_img = 10.0 / sx.max(0.05);
+
+                        if let Some((idx, handle)) =
+                            this.annotate.hit_test_topmost((ix, iy), tol_img, (sx, sy))
+                        {
+                            let is_text = this.annotate.items[idx].tool == AnnotationTool::Text;
+                            if event.click_count == 2 && is_text {
+                                this.annotate.selected = Some(idx);
+                                this.annotate.editing_text = Some(idx);
+                                cx.notify();
+                                return;
+                            }
+                            let start_item = this.annotate.items[idx].clone();
+                            this.annotate.color = start_item.color;
+                            this.annotate.stroke_px = start_item.stroke_px;
+                            this.annotate.selected = Some(idx);
+                            this.annotate.drag = Some(AnnotateDrag {
+                                index: idx,
+                                handle,
+                                start_cursor_img: (ix, iy),
+                                start_item,
+                                moved: false,
+                                snapshot_before: this.annotate.items.clone(),
+                            });
+                            cx.notify();
+                            return;
+                        }
+
+                        if this.annotate.select_mode {
+                            this.annotate.selected = None;
+                            cx.notify();
+                            return;
+                        }
+
+                        this.annotate.selected = None;
                         if this.annotate.tool == AnnotationTool::Text {
                             let idx = this.annotate.items.len();
                             this.annotate.commit(AnnotationItem {
@@ -5559,14 +5803,21 @@ impl Render for LumenViewer {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.dragging_pan = false;
                     this.crop.drag = None;
+                    if let Some(drag) = this.annotate.drag.take() {
+                        if drag.moved {
+                            this.annotate.push_undo_snapshot(drag.snapshot_before);
+                        }
+                        cx.notify();
+                    }
                     if let Some(draft) = this.annotate.draft.take() {
                         let dx = (draft.x1 - draft.x0).abs();
                         let dy = (draft.y1 - draft.y0).abs();
                         if dx >= 2.0 || dy >= 2.0 {
                             this.annotate.commit(draft);
+                            cx.notify();
                         }
                     }
                     if let Some(cmp) = this.compare.as_mut() {
@@ -5750,6 +6001,7 @@ impl Render for LumenViewer {
                 let sx = ix + (it.x0 / ew.max(1) as f32) * dw;
                 let sy = iy + (it.y0 / eh.max(1) as f32) * dh;
                 let editing = self.annotate.editing_text == Some(i);
+                let selected = self.annotate.active && self.annotate.selected == Some(i);
                 let label = if editing {
                     format!("{}▏", it.text)
                 } else {
@@ -5767,12 +6019,13 @@ impl Render for LumenViewer {
                         .py(px(3.0))
                         .rounded(px(6.0))
                         .bg(gpui::rgba(0x0F172AD8))
-                        .border_1()
-                        .border_color(if editing {
-                            theme.accent
-                        } else {
-                            gpui::rgba(it.color.hex_u32())
+                        .when(selected || editing, |el| {
+                            el.border_2().border_color(theme.accent)
                         })
+                        .when(!selected && !editing, |el| {
+                            el.border_1().border_color(gpui::rgba(it.color.hex_u32()))
+                        })
+                        .when(self.annotate.active, |el| el.cursor_pointer())
                         .text_xs()
                         .text_color(gpui::rgba(it.color.hex_u32()))
                         .child(label),

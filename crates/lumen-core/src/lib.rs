@@ -1,3 +1,4 @@
+pub mod blur;
 pub mod cache;
 pub mod camera;
 pub mod cancel;
@@ -7,6 +8,7 @@ pub mod prefetch;
 pub mod traits;
 pub mod types;
 
+pub use blur::{blur_4ch_region, blur_radius_for_image};
 pub use cache::{DEFAULT_CACHE_BUDGET_BYTES, LruImageCache};
 pub use camera::{
     MAX_ZOOM, MIN_ZOOM, PIXEL_GRID_MIN_ZOOM, TIER1_MAX_EDGE_PX, TIER2_EDGE_THRESHOLD,

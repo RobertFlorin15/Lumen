@@ -1,4 +1,4 @@
-use lumen_core::{AnnotationItem, AnnotationTool};
+use lumen_core::{AnnotationItem, AnnotationTool, blur_4ch_region, blur_radius_for_image};
 
 /// Renders non-destructive markup annotations onto an RGBA8 image buffer in-place.
 pub fn apply_annotations_rgba(
@@ -22,8 +22,14 @@ pub fn apply_annotations_rgba(
         let stroke = item.stroke_px.clamp(1.0, 24.0);
         match item.tool {
             AnnotationTool::Blur => {
-                let block = (stroke * 3.5).clamp(10.0, 32.0) as u32;
-                pixelate_rect(rgba, width, height, item.x0, item.y0, item.x1, item.y1, block);
+                if let Some((lx, ty, rx, by)) =
+                    norm_rect(item.x0, item.y0, item.x1, item.y1, width, height)
+                {
+                    let radius = blur_radius_for_image(stroke, width, height)
+                        .round()
+                        .max(1.0) as u32;
+                    blur_4ch_region(rgba, width, height, lx, ty, rx, by, radius);
+                }
             }
             AnnotationTool::Highlight => {
                 let mut hi = color;
@@ -85,65 +91,6 @@ fn blend_pixel(rgba: &mut [u8], w: u32, x: u32, y: u32, src: [u8; 4], alpha_mul:
     rgba[idx + 3] = (255.0 * (a + (rgba[idx + 3] as f32 / 255.0) * inv))
         .round()
         .clamp(0.0, 255.0) as u8;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pixelate_rect(
-    rgba: &mut [u8],
-    w: u32,
-    h: u32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    block: u32,
-) {
-    let Some((lx, ty, rx, by)) = norm_rect(x0, y0, x1, y1, w, h) else {
-        return;
-    };
-    let step = block.max(4);
-    let mut y = ty;
-    while y < by {
-        let y_end = (y + step).min(by);
-        let mut x = lx;
-        while x < rx {
-            let x_end = (x + step).min(rx);
-            let mut sr = 0u64;
-            let mut sg = 0u64;
-            let mut sb = 0u64;
-            let mut sa = 0u64;
-            let mut count = 0u64;
-            for py in y..y_end {
-                for px in x..x_end {
-                    let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
-                    sr += rgba[idx] as u64;
-                    sg += rgba[idx + 1] as u64;
-                    sb += rgba[idx + 2] as u64;
-                    sa += rgba[idx + 3] as u64;
-                    count += 1;
-                }
-            }
-            if let (Some(ar), Some(ag), Some(ab), Some(aa)) = (
-                sr.checked_div(count),
-                sg.checked_div(count),
-                sb.checked_div(count),
-                sa.checked_div(count),
-            ) {
-                let (ar, ag, ab, aa) = (ar as u8, ag as u8, ab as u8, aa as u8);
-                for py in y..y_end {
-                    for px in x..x_end {
-                        let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
-                        rgba[idx] = ar;
-                        rgba[idx + 1] = ag;
-                        rgba[idx + 2] = ab;
-                        rgba[idx + 3] = aa;
-                    }
-                }
-            }
-            x += step;
-        }
-        y += step;
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,6 +435,20 @@ mod tests {
             },
         ];
         apply_annotations_rgba(&mut buf, w, h, &items);
+        // Interior pixels of blurred checkerboard region should be homogenized around ~127.
+        for y in 2..10 {
+            for x in 2..10 {
+                let blur_idx = ((y * w + x) * 4) as usize;
+                assert!(
+                    (90..=165).contains(&buf[blur_idx]),
+                    "expected blurred pixel at ({x},{y}), got {}",
+                    buf[blur_idx]
+                );
+            }
+        }
+        // Untouched pixel outside annotations remains 0 or 255.
+        let outside_idx = ((15 * w + 1) * 4) as usize;
+        assert!(buf[outside_idx] == 0 || buf[outside_idx] == 255);
         // Rect top edge pixel should carry green tint
         let rect_idx = ((2 * w + 20) * 4) as usize;
         assert!(buf[rect_idx + 1] > 150);
