@@ -142,7 +142,7 @@ impl FreedesktopThumbnailCache {
             width: w,
             height: h,
             format: PixelFormat::Bgra8,
-            pixels: Arc::from(bgra),
+            pixels: Arc::new(bgra),
             delay: None,
         })
     }
@@ -284,7 +284,7 @@ mod tests {
             width: 8,
             height: 4,
             format: PixelFormat::Bgra8,
-            pixels: Arc::from([10u8, 20, 30, 255].repeat(8 * 4)),
+            pixels: Arc::new([10u8, 20, 30, 255].repeat(8 * 4)),
             delay: None,
         };
 
