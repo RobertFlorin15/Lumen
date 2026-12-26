@@ -113,16 +113,16 @@ Measured on **16-core Linux (Wayland)**, release build (`2026-12-26`):
 
 | Fixture | Resolution | Min (ms) | Median (ms) | VmRSS (MiB) | PSS (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `bench_12mp.jpg` | 4000×3000 | 23.34 | 30.48 | 26.3 | 23.9 |
-| `bench_24mp.jpg` | 6000×4000 | 29.51 | 32.38 | 44.8 | 42.4 |
-| `bench_12mp.png` | 4000×3000 | 57.78 | 58.78 | 73.9 | 71.5 |
-| `bench_12mp.webp` | 4000×3000 | 130.27 | 130.75 | 77.8 | 75.3 |
+| `bench_12mp.jpg` | 4000×3000 | 24.75 | 32.75 | 26.5 | 24.1 |
+| `bench_24mp.jpg` | 6000×4000 | 30.14 | 31.94 | 44.9 | 42.6 |
+| `bench_12mp.png` | 4000×3000 | 42.99 | 44.79 | 39.5 | 37.1 |
+| `bench_12mp.webp` | 4000×3000 | 109.52 | 110.54 | 35.4 | 32.9 |
 
-- **Arrow-key scrubbing (hot LRU cache):** `0.0001 ms/image` (`75.0%` hit rate across 10 × 12 MP JPEGs, `332.98 ms` total cold-to-warm, cache `124.8 MiB / 384 MiB`, `192.0 MiB VmRSS / 189.6 MiB PSS`).
-- **Cold startup (first presented Wayland frame with 12 MP JPEG):** `138.43 ms` median, `150.8 MiB VmRSS / 145.3 MiB PSS` (includes Vulkan/`wgpu` device initialization + reduced-IDCT Tier-1 decode, with folder scan, prefetch, and portal D-Bus deferred post-first-frame).
+- **Arrow-key scrubbing (hot LRU cache):** `0.0002 ms/image` (`75.0%` hit rate across 10 × 12 MP JPEGs, `339.12 ms` total cold-to-warm, cache `124.8 MiB / 384 MiB`, `192.4 MiB VmRSS / 190.0 MiB PSS`).
+- **Cold startup (first presented Wayland frame with 12 MP JPEG):** `84.00 ms` median, `64.7 MiB VmRSS / 61.3 MiB PSS` (Vulkan/`wgpu` direct init without discarded EGL probe + reduced-IDCT Tier-1 decode, with folder scan, prefetch, and portal D-Bus deferred post-first-frame).
 - **24 MP steady-state memory (live Wayland, inside `target/bench-fixtures/`):**
-  - **Lumen:** `271.2 MiB VmRSS / 265.6 MiB PSS` (with sibling fixtures prefetched post-first-frame; `44.8 MiB VmRSS / 42.4 MiB PSS` headless decode).
-  - **GNOME Loupe:** `226.1 MiB VmRSS / 213.5 MiB PSS`.
+  - **Lumen:** `98.8 MiB VmRSS / 95.3 MiB PSS` (including sibling fixtures prefetched post-first-frame; **2.3× less RAM** than GNOME Loupe).
+  - **GNOME Loupe:** `225.7 MiB VmRSS / 212.2 MiB PSS`.
 
 ---
 
