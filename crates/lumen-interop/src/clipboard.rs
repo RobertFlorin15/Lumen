@@ -28,6 +28,24 @@ impl LinuxClipboard {
         format!("copy\n{}", FreedesktopThumbnailCache::canonical_file_uri(path))
     }
 
+    pub fn format_multi_uri_list(paths: &[std::path::PathBuf]) -> String {
+        let mut out = String::new();
+        for p in paths {
+            out.push_str(&FreedesktopThumbnailCache::canonical_file_uri(p));
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    pub fn format_multi_gnome_copied_files(paths: &[std::path::PathBuf]) -> String {
+        let mut out = String::from("copy");
+        for p in paths {
+            out.push('\n');
+            out.push_str(&FreedesktopThumbnailCache::canonical_file_uri(p));
+        }
+        out
+    }
+
     pub fn copy(&self, payload: ClipboardPayload) -> Result<(), LumenError> {
         let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
@@ -85,6 +103,43 @@ impl LinuxClipboard {
                 }
                 Err(LumenError::Interop(
                     "no working clipboard helper found for file URI (install wl-clipboard or xclip)"
+                        .into(),
+                ))
+            }
+            ClipboardPayload::FileUris(paths) => {
+                if paths.is_empty() {
+                    return Ok(());
+                }
+                let uri_list = Self::format_multi_uri_list(&paths);
+                let gnome_files = Self::format_multi_gnome_copied_files(&paths);
+                if has_wayland
+                    && spawn_clipboard_helper(
+                        "wl-copy",
+                        &["--type", "text/uri-list"],
+                        uri_list.as_bytes(),
+                    )
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                if has_x11
+                    && spawn_clipboard_helper(
+                        "xclip",
+                        &[
+                            "-selection",
+                            "clipboard",
+                            "-t",
+                            "x-special/gnome-copied-files",
+                            "-i",
+                        ],
+                        gnome_files.as_bytes(),
+                    )
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                Err(LumenError::Interop(
+                    "no working clipboard helper found for file URIs (install wl-clipboard or xclip)"
                         .into(),
                 ))
             }
@@ -170,6 +225,18 @@ mod tests {
         assert_eq!(
             LinuxClipboard::format_gnome_copied_files(p),
             "copy\nfile:///tmp/my%20photo.jpg"
+        );
+        let multi = vec![
+            std::path::PathBuf::from("/tmp/a b.jpg"),
+            std::path::PathBuf::from("/tmp/c.png"),
+        ];
+        assert_eq!(
+            LinuxClipboard::format_multi_uri_list(&multi),
+            "file:///tmp/a%20b.jpg\r\nfile:///tmp/c.png\r\n"
+        );
+        assert_eq!(
+            LinuxClipboard::format_multi_gnome_copied_files(&multi),
+            "copy\nfile:///tmp/a%20b.jpg\nfile:///tmp/c.png"
         );
     }
 }

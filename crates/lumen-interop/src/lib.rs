@@ -10,6 +10,7 @@ pub mod print;
 pub mod state;
 pub mod thumbnails;
 pub mod trash;
+pub mod triage;
 pub mod wallpaper;
 
 pub use clipboard::LinuxClipboard;

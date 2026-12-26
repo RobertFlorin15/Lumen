@@ -3,8 +3,8 @@ use std::process::{Command, Stdio};
 
 use lumen_core::{
     ClipboardPayload, DecodedFrame, DesktopInterop, ExternalAppEntry, ImageFormat, ImageKey,
-    LumenError, PortalAppearance, PrintOutcome, ThumbnailSize, TrashReceipt, WallpaperOutcome,
-    WatchHandle,
+    LumenError, PhotoTriage, PortalAppearance, PrintOutcome, ThumbnailSize, TrashReceipt,
+    WallpaperOutcome, WatchHandle,
 };
 
 use crate::chooser;
@@ -14,6 +14,7 @@ use crate::portal;
 use crate::print;
 use crate::thumbnails::FreedesktopThumbnailCache;
 use crate::trash::XdgTrash;
+use crate::triage;
 use crate::wallpaper;
 
 /// Native Linux / Ubuntu / GNOME implementation of `DesktopInterop`.
@@ -146,5 +147,27 @@ impl DesktopInterop for LinuxDesktopInterop {
 
     fn launch_with_app(&self, exec_line: &str, path: &Path) -> Result<(), LumenError> {
         open_with::launch_desktop_exec(exec_line, path)
+    }
+
+    fn open_external_url(&self, url: &str) -> Result<(), LumenError> {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(LumenError::Interop("only http(s) URLs may be opened".into()));
+        }
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| LumenError::Interop(format!("failed to open URL: {e}")))?;
+        Ok(())
+    }
+
+    fn read_photo_triage(&self, path: &Path) -> PhotoTriage {
+        triage::read_photo_triage(path)
+    }
+
+    fn write_photo_triage(&self, path: &Path, state: PhotoTriage) -> Result<(), LumenError> {
+        triage::write_photo_triage(path, state)
     }
 }
