@@ -1,24 +1,31 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use flume::Sender;
 use gpui::{
-    App, Bounds, BoxShadow, Context, CursorStyle, Decorations, FocusHandle, Focusable,
+    App, Bounds, BoxShadow, Context, Corners, CursorStyle, Decorations, FocusHandle, Focusable,
     HitboxBehavior, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
     ResizeEdge, ScrollDelta, ScrollEvent, Size, StatefulInteractiveElement, Styled, Window,
-    canvas, div, point, prelude::FluentBuilder, px, rgba, transparent_black,
+    canvas, div, point, prelude::FluentBuilder, px, size, transparent_black,
 };
 use lumen_core::{
-    FolderEntry, ImageFormat, ImageKey, TransformState, TrashReceipt, ViewportCamera,
+    ColorSpaceInfo, FolderEntry, ImageFormat, ImageKey, PIXEL_GRID_MIN_ZOOM, TIER2_TILE_SIZE,
+    ThumbnailSize, TileCoord, TransformState, TrashReceipt, ViewportCamera,
 };
 
-use crate::atlas::{AtlasEntry, AtlasSlotKey, GpuAtlasRegistry, frame_to_render_image};
+use crate::atlas::{
+    AtlasEntry, AtlasSlotKey, GpuAtlasRegistry, ThumbAtlasEntry, TileAtlasEntry, TileSlotKey,
+    frame_to_render_image, frames_to_render_image,
+};
+use crate::filmstrip::FilmstripState;
 use crate::protocol::{BackendEvent, UiCommand};
 use crate::theme::{LumenTheme, ThemeKind};
-use crate::viewport::paint_active_image;
+use crate::viewport::{PaintTile, paint_active_image};
 
 const HUD_AUTO_HIDE_AFTER: Duration = Duration::from_millis(2600);
 const TOAST_AUTO_HIDE_AFTER: Duration = Duration::from_secs(5);
+const RAW_AUTO_DEVELOP_DELAY: Duration = Duration::from_millis(400);
 const CSD_SHADOW_INSET_PX: f32 = 10.0;
 const CSD_CORNER_RADIUS_PX: f32 = 12.0;
 
@@ -37,12 +44,15 @@ struct ActiveDisplay {
     native_size: (u32, u32),
     format: ImageFormat,
     has_alpha: bool,
+    is_vector: bool,
+    is_raw_preview: bool,
+    color_space: ColorSpaceInfo,
     transform: TransformState,
     atlas_entry: AtlasEntry,
 }
 
-/// Pure GPUI `0.3` image viewer view with frameless CSD, 4 original themes,
-/// 120 Hz cursor-centered zoom/pan, instant arrow-key scrubbing, and Trash Undo toast.
+/// Pure GPUI `0.3` image viewer with frameless CSD, 4 original themes, 120 Hz zoom/pan,
+/// Tier-2 512×512 tiling, pixel grid (>400%), animation playback, RAW upgrade, and virtualized filmstrip.
 pub struct LumenViewer {
     focus_handle: FocusHandle,
     cmd_tx: Sender<UiCommand>,
@@ -51,15 +61,27 @@ pub struct LumenViewer {
     active_index: Option<usize>,
     active_key: Option<ImageKey>,
     nav_gen: u64,
+    tile_gen: u64,
+    active_tile_bucket: Option<u32>,
+    in_flight_tiles: HashSet<TileCoord>,
     camera: ViewportCamera,
     atlas: GpuAtlasRegistry,
     active_display: Option<ActiveDisplay>,
     decode_error: Option<String>,
     last_viewport_logical: (f32, f32),
+    last_window_content_logical: (f32, f32),
     last_scale_factor: f32,
     last_requested_tier1: (u32, u32),
     dragging_pan: bool,
     last_drag_pos: Point<Pixels>,
+    show_pixel_grid: bool,
+    anim_frame_index: usize,
+    anim_playing: bool,
+    anim_gen: u64,
+    raw_develop_requested_gen: u64,
+    raw_upgrade_timer_gen: u64,
+    filmstrip: FilmstripState,
+    requested_thumbs: HashSet<ImageKey>,
     hud_visible: bool,
     hud_hovered: bool,
     hud_deadline_gen: u64,
@@ -84,15 +106,27 @@ impl LumenViewer {
             active_index: None,
             active_key: None,
             nav_gen: 1,
+            tile_gen: 1,
+            active_tile_bucket: None,
+            in_flight_tiles: HashSet::new(),
             camera: ViewportCamera::default(),
             atlas: GpuAtlasRegistry::default(),
             active_display: None,
             decode_error: None,
             last_viewport_logical: (1280.0, 800.0),
+            last_window_content_logical: (1280.0, 800.0),
             last_scale_factor: 1.0,
             last_requested_tier1: (0, 0),
             dragging_pan: false,
             last_drag_pos: point(px(0.0), px(0.0)),
+            show_pixel_grid: true,
+            anim_frame_index: 0,
+            anim_playing: true,
+            anim_gen: 0,
+            raw_develop_requested_gen: 0,
+            raw_upgrade_timer_gen: 0,
+            filmstrip: FilmstripState::new(),
+            requested_thumbs: HashSet::new(),
             hud_visible: true,
             hud_hovered: false,
             hud_deadline_gen: 0,
@@ -131,6 +165,16 @@ impl LumenViewer {
                     if self.active_key.as_ref() != Some(&new_key) {
                         self.active_key = Some(new_key);
                     }
+                    if self.filmstrip.visible {
+                        self.filmstrip.ensure_index_visible(
+                            idx,
+                            self.entries.len(),
+                            self.last_window_content_logical.0,
+                        );
+                    }
+                }
+                if self.filmstrip.visible {
+                    self.request_visible_thumbnails();
                 }
                 cx.notify();
             }
@@ -142,14 +186,38 @@ impl LumenViewer {
                 format,
                 has_alpha,
                 transform,
+                is_vector,
+                is_raw_preview,
+                color_space,
+                animation_frames,
             } => {
                 if nav_gen < self.nav_gen {
                     return;
                 }
                 self.nav_gen = self.nav_gen.max(nav_gen);
-                let Some(render_image) = frame_to_render_image(&frame) else {
-                    return;
+
+                let (render_image, anim_delays) = if let Some(ref seq) = animation_frames
+                    && seq.len() > 1
+                {
+                    let Some((ri, delays)) = frames_to_render_image(seq) else {
+                        return;
+                    };
+                    (ri, delays)
+                } else {
+                    let Some(ri) = frame_to_render_image(&frame) else {
+                        return;
+                    };
+                    (ri, Vec::new())
                 };
+
+                let total_bytes = if let Some(ref seq) = animation_frames
+                    && seq.len() > 1
+                {
+                    seq.iter().map(|f| f.byte_len()).sum()
+                } else {
+                    frame.byte_len()
+                };
+
                 let slot = AtlasSlotKey {
                     key: key.clone(),
                     transform,
@@ -161,7 +229,11 @@ impl LumenViewer {
                     native_size,
                     format,
                     has_alpha,
-                    byte_len: frame.byte_len(),
+                    is_vector,
+                    is_raw_preview,
+                    color_space: color_space.clone(),
+                    anim_delays: anim_delays.clone(),
+                    byte_len: total_bytes,
                     last_used: 0,
                 };
                 self.atlas.insert(slot, entry.clone(), true);
@@ -171,11 +243,66 @@ impl LumenViewer {
                     native_size,
                     format,
                     has_alpha,
+                    is_vector,
+                    is_raw_preview,
+                    color_space,
                     transform,
                     atlas_entry: entry,
                 });
                 self.last_requested_tier1 = (frame.width, frame.height);
+
+                // Start or reset animation playback loop.
+                self.anim_frame_index = 0;
+                if anim_delays.len() > 1 {
+                    self.anim_playing = true;
+                    self.start_animation_loop(anim_delays, cx);
+                } else {
+                    self.anim_gen += 1;
+                }
+
+                // Schedule full RAW demosaic after a brief settle when viewing a preview.
+                if is_raw_preview {
+                    self.schedule_raw_auto_develop(nav_gen, cx);
+                }
+
+                self.sync_tier2_tiles();
                 self.update_window_title(window);
+                cx.notify();
+            }
+            BackendEvent::TileReady {
+                key,
+                nav_gen,
+                tile_gen,
+                transform,
+                coord,
+                frame,
+            } => {
+                if nav_gen != self.nav_gen
+                    || tile_gen != self.tile_gen
+                    || self.active_key.as_ref() != Some(&key)
+                    || transform != self.camera.transform
+                {
+                    return;
+                }
+                self.in_flight_tiles.remove(&coord);
+                let Some(render_image) = frame_to_render_image(&frame) else {
+                    return;
+                };
+                let slot = TileSlotKey {
+                    key,
+                    transform,
+                    coord,
+                };
+                self.atlas.insert_tile(
+                    slot,
+                    TileAtlasEntry {
+                        image: render_image,
+                        width: frame.width,
+                        height: frame.height,
+                        byte_len: frame.byte_len(),
+                        last_used: 0,
+                    },
+                );
                 cx.notify();
             }
             BackendEvent::NeighborWarmed {
@@ -185,6 +312,9 @@ impl LumenViewer {
                 format,
                 has_alpha,
                 transform,
+                is_vector,
+                is_raw_preview,
+                color_space,
             } => {
                 let Some(render_image) = frame_to_render_image(&frame) else {
                     return;
@@ -197,10 +327,33 @@ impl LumenViewer {
                     native_size,
                     format,
                     has_alpha,
+                    is_vector,
+                    is_raw_preview,
+                    color_space,
+                    anim_delays: Vec::new(),
                     byte_len: frame.byte_len(),
                     last_used: 0,
                 };
                 self.atlas.insert(slot, entry, false);
+            }
+            BackendEvent::ThumbnailReady { key, frame } => {
+                self.requested_thumbs.remove(&key);
+                let Some(image) = frame_to_render_image(&frame) else {
+                    return;
+                };
+                self.atlas.insert_thumbnail(
+                    key,
+                    ThumbAtlasEntry {
+                        image,
+                        width: frame.width,
+                        height: frame.height,
+                        byte_len: frame.byte_len(),
+                        last_used: 0,
+                    },
+                );
+                if self.filmstrip.visible {
+                    cx.notify();
+                }
             }
             BackendEvent::DecodeFailed {
                 key,
@@ -213,10 +366,15 @@ impl LumenViewer {
                 self.active_key = Some(key);
                 self.active_display = None;
                 self.decode_error = Some(message);
+                self.anim_gen += 1;
+                self.atlas.clear_tiles();
+                self.in_flight_tiles.clear();
                 cx.notify();
             }
             BackendEvent::Trashed { receipt, filename } => {
                 self.atlas.remove_path(&receipt.original_path);
+                self.requested_thumbs
+                    .retain(|k| k.path != receipt.original_path);
                 self.show_toast(
                     format!("Moved \"{filename}\" to Trash"),
                     Some(receipt),
@@ -236,6 +394,77 @@ impl LumenViewer {
                 self.show_toast(msg, None, true, window, cx);
             }
         }
+    }
+
+    fn start_animation_loop(&mut self, delays: Vec<Duration>, cx: &mut Context<Self>) {
+        self.anim_gen += 1;
+        let expected_gen = self.anim_gen;
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let mut idx = 0usize;
+            loop {
+                let wait = delays
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(Duration::from_millis(100))
+                    .max(Duration::from_millis(16));
+                executor.timer(wait).await;
+                let keep_going = this.update(cx, |this, cx| {
+                    if this.anim_gen != expected_gen || !this.anim_playing {
+                        return false;
+                    }
+                    idx = (idx + 1) % delays.len().max(1);
+                    this.anim_frame_index = idx;
+                    cx.notify();
+                    true
+                });
+                match keep_going {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn schedule_raw_auto_develop(&mut self, nav_gen: u64, cx: &mut Context<Self>) {
+        self.raw_upgrade_timer_gen += 1;
+        let timer_gen = self.raw_upgrade_timer_gen;
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(RAW_AUTO_DEVELOP_DELAY).await;
+            let _ = this.update(cx, |this, _cx| {
+                if this.raw_upgrade_timer_gen == timer_gen
+                    && this.nav_gen == nav_gen
+                    && this.active_display.as_ref().is_some_and(|d| d.is_raw_preview)
+                {
+                    this.trigger_raw_full_develop();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_raw_full_develop(&mut self) {
+        if self.raw_develop_requested_gen == self.nav_gen {
+            return;
+        }
+        let Some(key) = self.active_key.clone() else {
+            return;
+        };
+        let Some(d) = &self.active_display else {
+            return;
+        };
+        if !d.is_raw_preview {
+            return;
+        }
+        self.raw_develop_requested_gen = self.nav_gen;
+        let _ = self.cmd_tx.send(UiCommand::DevelopRawFull {
+            key,
+            nav_gen: self.nav_gen,
+            viewport_px: self.current_viewport_device_px(),
+            transform: self.camera.transform,
+        });
     }
 
     fn update_window_title(&self, window: &mut Window) {
@@ -277,13 +506,29 @@ impl LumenViewer {
         }
 
         self.nav_gen += 1;
+        self.tile_gen += 1;
+        self.anim_gen += 1;
+        self.raw_upgrade_timer_gen += 1;
+        self.active_tile_bucket = None;
+        self.in_flight_tiles.clear();
+        self.atlas.clear_tiles();
         let nav_gen = self.nav_gen;
         self.active_index = Some(target);
         let entry = &self.entries[target];
         let key = entry.image_key();
         self.active_key = Some(key.clone());
         self.decode_error = None;
+        self.anim_frame_index = 0;
         self.camera.reset_for_new_image();
+
+        if self.filmstrip.visible {
+            self.filmstrip.ensure_index_visible(
+                target,
+                self.entries.len(),
+                self.last_window_content_logical.0,
+            );
+            self.request_visible_thumbnails();
+        }
 
         // Instant <1-frame swap when the neighbor frame is already resident in the GPU atlas.
         if let Some(warmed) = self
@@ -298,6 +543,9 @@ impl LumenViewer {
                 native_size: warmed.native_size,
                 format: warmed.format,
                 has_alpha: warmed.has_alpha,
+                is_vector: warmed.is_vector,
+                is_raw_preview: warmed.is_raw_preview,
+                color_space: warmed.color_space.clone(),
                 transform: self.camera.transform,
                 atlas_entry: warmed,
             });
@@ -335,6 +583,9 @@ impl LumenViewer {
             display.native_size,
         );
         self.last_requested_tier1 = desired;
+        self.tile_gen += 1;
+        self.in_flight_tiles.clear();
+        self.atlas.clear_tiles();
         let _ = self.cmd_tx.send(UiCommand::RequestViewportFrame {
             key,
             nav_gen: self.nav_gen,
@@ -345,22 +596,145 @@ impl LumenViewer {
     }
 
     fn maybe_request_higher_res_tier1(&mut self) {
-        let Some(display) = &self.active_display else {
+        let Some((native_size, is_raw_preview, cur_w, cur_h, disp_transform)) =
+            self.active_display.as_ref().map(|d| {
+                (
+                    d.native_size,
+                    d.is_raw_preview,
+                    d.atlas_entry.frame_width,
+                    d.atlas_entry.frame_height,
+                    d.transform,
+                )
+            })
+        else {
             return;
         };
+        let resolved_zoom = self.camera.resolved_zoom(
+            self.last_viewport_logical,
+            self.last_scale_factor,
+            native_size,
+        );
+        if is_raw_preview && resolved_zoom > 1.01 {
+            self.trigger_raw_full_develop();
+        }
         let desired = self.camera.desired_tier1_device_size(
             self.last_viewport_logical,
             self.last_scale_factor,
-            display.native_size,
+            native_size,
         );
-        let cur_w = display.atlas_entry.frame_width;
-        let cur_h = display.atlas_entry.frame_height;
         let needs_upgrade = (desired.0 > cur_w.saturating_mul(115) / 100
             || desired.1 > cur_h.saturating_mul(115) / 100)
             && desired != self.last_requested_tier1;
-        let transform_mismatch = display.transform != self.camera.transform;
+        let transform_mismatch = disp_transform != self.camera.transform;
         if needs_upgrade || transform_mismatch {
             self.request_transformed_frame(true);
+        }
+        self.sync_tier2_tiles();
+    }
+
+    fn sync_tier2_tiles(&mut self) {
+        let (Some(key), Some(d)) = (self.active_key.clone(), self.active_display.as_ref()) else {
+            self.atlas.clear_tiles();
+            self.in_flight_tiles.clear();
+            self.active_tile_bucket = None;
+            return;
+        };
+        let vp = self.last_viewport_logical;
+        let scale = self.last_scale_factor;
+        let resolved_zoom = self.camera.resolved_zoom(vp, scale, d.native_size);
+
+        if !ViewportCamera::needs_tier2_tiling(d.native_size, d.is_vector, resolved_zoom) {
+            if self.active_tile_bucket.is_some() {
+                self.tile_gen += 1;
+                self.active_tile_bucket = None;
+                self.in_flight_tiles.clear();
+                self.atlas.clear_tiles();
+            }
+            return;
+        }
+
+        let bucket = if d.is_vector {
+            ViewportCamera::vector_zoom_bucket_hundredths(resolved_zoom)
+        } else {
+            100
+        };
+
+        if self.active_tile_bucket != Some(bucket) {
+            self.tile_gen += 1;
+            self.active_tile_bucket = Some(bucket);
+            self.in_flight_tiles.clear();
+        }
+        self.atlas
+            .retain_tiles_for(&key, self.camera.transform, bucket);
+
+        let coords =
+            self.camera
+                .visible_tile_coords(vp, scale, d.native_size, TIER2_TILE_SIZE, bucket, 1);
+
+        let mut visible_slots = HashSet::with_capacity(coords.len());
+        let mut missing = Vec::new();
+        for coord in coords {
+            let slot = TileSlotKey {
+                key: key.clone(),
+                transform: self.camera.transform,
+                coord,
+            };
+            visible_slots.insert(slot.clone());
+            if !self.atlas.has_tile(&slot) && !self.in_flight_tiles.contains(&coord) {
+                self.in_flight_tiles.insert(coord);
+                missing.push(coord);
+            }
+        }
+        self.atlas.set_visible_tiles(visible_slots);
+
+        if !missing.is_empty() {
+            let _ = self.cmd_tx.send(UiCommand::RequestTiles {
+                key,
+                nav_gen: self.nav_gen,
+                tile_gen: self.tile_gen,
+                transform: self.camera.transform,
+                coords: missing,
+            });
+        }
+    }
+
+    fn toggle_filmstrip(&mut self, cx: &mut Context<Self>) {
+        self.filmstrip.visible = !self.filmstrip.visible;
+        if self.filmstrip.visible {
+            if let Some(idx) = self.active_index {
+                self.filmstrip.ensure_index_visible(
+                    idx,
+                    self.entries.len(),
+                    self.last_window_content_logical.0,
+                );
+            }
+            self.request_visible_thumbnails();
+        }
+        cx.notify();
+    }
+
+    fn request_visible_thumbnails(&mut self) {
+        if !self.filmstrip.visible || self.entries.is_empty() {
+            return;
+        }
+        let range = self
+            .filmstrip
+            .request_range(self.entries.len(), self.last_window_content_logical.0);
+        let mut batch = Vec::new();
+        for idx in range {
+            if let Some(entry) = self.entries.get(idx) {
+                let key = entry.image_key();
+                if !self.atlas.has_thumbnail(&key) && !self.requested_thumbs.contains(&key) {
+                    self.requested_thumbs.insert(key);
+                    batch.push(entry.clone());
+                }
+            }
+        }
+        if !batch.is_empty() {
+            let _ = self.cmd_tx.send(UiCommand::RequestThumbnails {
+                entries: batch,
+                size: ThumbnailSize::Large,
+            });
         }
     }
 
@@ -435,6 +809,45 @@ impl LumenViewer {
         cx.notify();
     }
 
+    fn collect_paint_tiles(&mut self) -> Vec<PaintTile> {
+        let (Some(key), Some(d), Some(bucket)) = (
+            self.active_key.clone(),
+            self.active_display.as_ref(),
+            self.active_tile_bucket,
+        ) else {
+            return Vec::new();
+        };
+        let vp = self.last_viewport_logical;
+        let scale = self.last_scale_factor;
+        let coords =
+            self.camera
+                .visible_tile_coords(vp, scale, d.native_size, TIER2_TILE_SIZE, bucket, 0);
+        let mut out = Vec::with_capacity(coords.len());
+        for coord in coords {
+            let slot = TileSlotKey {
+                key: key.clone(),
+                transform: self.camera.transform,
+                coord,
+            };
+            if let Some(entry) = self.atlas.get_tile(&slot) {
+                let rect = self.camera.tile_rect_logical(
+                    coord,
+                    entry.width,
+                    entry.height,
+                    TIER2_TILE_SIZE,
+                    vp,
+                    scale,
+                    d.native_size,
+                );
+                out.push(PaintTile {
+                    image: entry.image.clone(),
+                    rect_local: rect,
+                });
+            }
+        }
+        out
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -475,6 +888,7 @@ impl LumenViewer {
                         self.last_scale_factor,
                         d.native_size,
                     );
+                    self.sync_tier2_tiles();
                     cx.notify();
                 }
             }
@@ -524,6 +938,7 @@ impl LumenViewer {
                         self.last_scale_factor,
                         d.native_size,
                     );
+                    self.sync_tier2_tiles();
                     cx.notify();
                 }
             }
@@ -556,6 +971,53 @@ impl LumenViewer {
             (_, _, "t") => {
                 self.cycle_theme(cx);
             }
+            (_, _, "b") => {
+                self.toggle_filmstrip(cx);
+            }
+            (_, _, "g") => {
+                self.show_pixel_grid = !self.show_pixel_grid;
+                cx.notify();
+            }
+            (_, true, "d") => {
+                self.trigger_raw_full_develop();
+                cx.notify();
+            }
+            (_, _, "space") => {
+                if let Some(d) = &self.active_display
+                    && d.atlas_entry.anim_delays.len() > 1
+                {
+                    self.anim_playing = !self.anim_playing;
+                    if self.anim_playing {
+                        let delays = d.atlas_entry.anim_delays.clone();
+                        self.start_animation_loop(delays, cx);
+                    } else {
+                        self.anim_gen += 1;
+                    }
+                    cx.notify();
+                }
+            }
+            (_, _, ".") => {
+                if let Some(d) = &self.active_display
+                    && d.atlas_entry.anim_delays.len() > 1
+                {
+                    self.anim_playing = false;
+                    self.anim_gen += 1;
+                    self.anim_frame_index =
+                        (self.anim_frame_index + 1) % d.atlas_entry.anim_delays.len();
+                    cx.notify();
+                }
+            }
+            (_, _, ",") => {
+                if let Some(d) = &self.active_display
+                    && d.atlas_entry.anim_delays.len() > 1
+                {
+                    self.anim_playing = false;
+                    self.anim_gen += 1;
+                    let len = d.atlas_entry.anim_delays.len();
+                    self.anim_frame_index = (self.anim_frame_index + len - 1) % len;
+                    cx.notify();
+                }
+            }
             (_, _, "delete") => {
                 self.trigger_trash();
             }
@@ -574,13 +1036,29 @@ impl LumenViewer {
                     d.native_size,
                 );
                 let counter = match self.active_index {
-                    Some(i) if !self.entries.is_empty() => format!("{} / {}  ·  ", i + 1, self.entries.len()),
+                    Some(i) if !self.entries.is_empty() => {
+                        format!("{} / {}  ·  ", i + 1, self.entries.len())
+                    }
                     _ => String::new(),
                 };
-                format!("{counter}{}  ·  {ew} × {eh}  ·  {zoom_pct}%", d.format.display_name())
+                let cs_part = d
+                    .color_space
+                    .badge_label()
+                    .map(|l| format!("  ·  {l}"))
+                    .unwrap_or_default();
+                format!(
+                    "{counter}{}  ·  {ew} × {eh}  ·  {zoom_pct}%{cs_part}",
+                    d.format.display_name()
+                )
             }
             None => String::new(),
         };
+
+        let is_raw_preview = self.active_display.as_ref().is_some_and(|d| d.is_raw_preview);
+        let anim_info = self.active_display.as_ref().and_then(|d| {
+            let count = d.atlas_entry.anim_delays.len();
+            (count > 1).then_some((self.anim_frame_index + 1, count, self.anim_playing))
+        });
 
         div()
             .id("lumen-header")
@@ -641,6 +1119,43 @@ impl LumenViewer {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
+                    .when(is_raw_preview, |el| {
+                        el.child(self.hud_pill_button_owned(
+                            "raw-develop-btn",
+                            "RAW Preview · Develop".to_string(),
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.trigger_raw_full_develop();
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when_some(anim_info, |el, (cur, total, playing)| {
+                        let label = if playing {
+                            format!("⏸ {cur}/{total}")
+                        } else {
+                            format!("▶ {cur}/{total}")
+                        };
+                        el.child(self.hud_pill_button_owned(
+                            "anim-toggle-btn",
+                            label,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(d) = &this.active_display
+                                    && d.atlas_entry.anim_delays.len() > 1
+                                {
+                                    this.anim_playing = !this.anim_playing;
+                                    if this.anim_playing {
+                                        let delays = d.atlas_entry.anim_delays.clone();
+                                        this.start_animation_loop(delays, cx);
+                                    } else {
+                                        this.anim_gen += 1;
+                                    }
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
                     .child(self.hud_pill_button(
                         "theme-btn",
                         self.theme_kind.label(),
@@ -678,11 +1193,24 @@ impl LumenViewer {
         let can_next = self
             .active_index
             .is_some_and(|i| i + 1 < self.entries.len());
+        let bottom_px = if self.filmstrip.visible {
+            FilmstripState::STRIP_HEIGHT + 14.0
+        } else {
+            14.0
+        };
+        let show_grid_btn = self.active_display.as_ref().is_some_and(|d| {
+            !d.is_vector
+                && self.camera.resolved_zoom(
+                    self.last_viewport_logical,
+                    self.last_scale_factor,
+                    d.native_size,
+                ) >= PIXEL_GRID_MIN_ZOOM
+        });
 
         div()
             .id("lumen-bottom-hud")
             .absolute()
-            .bottom(px(14.0))
+            .bottom(px(bottom_px))
             .left_0()
             .right_0()
             .flex()
@@ -736,6 +1264,7 @@ impl LumenViewer {
                                     this.last_scale_factor,
                                     d.native_size,
                                 );
+                                this.sync_tier2_tiles();
                                 cx.notify();
                             }
                         }),
@@ -751,6 +1280,7 @@ impl LumenViewer {
                                     this.last_scale_factor,
                                     d.native_size,
                                 );
+                                this.sync_tier2_tiles();
                                 cx.notify();
                             }
                         }),
@@ -799,6 +1329,22 @@ impl LumenViewer {
                             }
                         }),
                     ))
+                    .when(show_grid_btn, |el| {
+                        let label = if self.show_pixel_grid {
+                            "Grid On"
+                        } else {
+                            "Grid Off"
+                        };
+                        el.child(self.hud_pill_button(
+                            "grid-toggle",
+                            label,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_pixel_grid = !this.show_pixel_grid;
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .child(self.hud_divider(theme))
                     .child(self.hud_icon_btn(
                         "rot-ccw",
@@ -847,6 +1393,18 @@ impl LumenViewer {
                         }),
                     ))
                     .child(self.hud_divider(theme))
+                    .child(self.hud_pill_button(
+                        "strip-toggle",
+                        if self.filmstrip.visible {
+                            "Strip •"
+                        } else {
+                            "Strip"
+                        },
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_filmstrip(cx);
+                        }),
+                    ))
                     .child(self.hud_icon_btn(
                         "trash-btn",
                         "⌫",
@@ -859,6 +1417,117 @@ impl LumenViewer {
             )
     }
 
+    fn render_filmstrip(
+        &mut self,
+        theme: LumenTheme,
+        strip_width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let range = self.filmstrip.visible_range(self.entries.len(), strip_width);
+        let scroll_off = self.filmstrip.scroll_offset_px;
+        let active_idx = self.active_index;
+
+        let mut slots = Vec::with_capacity(range.len());
+        for idx in range {
+            let Some(entry) = self.entries.get(idx) else {
+                continue;
+            };
+            let key = entry.image_key();
+            let thumb = self
+                .atlas
+                .get_thumbnail(&key)
+                .map(|t| (t.image.clone(), t.width, t.height));
+            let left_px = FilmstripState::STRIP_PAD_X + idx as f32 * FilmstripState::SLOT_STRIDE - scroll_off;
+            slots.push((idx, left_px, thumb, active_idx == Some(idx)));
+        }
+
+        div()
+            .id("lumen-filmstrip")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .h(px(FilmstripState::STRIP_HEIGHT))
+            .overflow_hidden()
+            .bg(theme.surface)
+            .border_t_1()
+            .border_color(theme.border)
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                this.hud_hovered = *hovered;
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                let (dx, dy) = match event.delta {
+                    ScrollDelta::Lines(p) => (p.x * 48.0, p.y * 48.0),
+                    ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
+                };
+                let delta = if dx.abs() > dy.abs() { -dx } else { -dy };
+                this.filmstrip.scroll_by(
+                    delta,
+                    this.entries.len(),
+                    this.last_window_content_logical.0,
+                );
+                this.request_visible_thumbnails();
+                cx.notify();
+            }))
+            .children(slots.into_iter().map(move |(idx, left_px, thumb, is_active)| {
+                let border_color = if is_active {
+                    theme.accent
+                } else {
+                    theme.border
+                };
+                let border_w = if is_active { px(2.0) } else { px(1.0) };
+
+                div()
+                    .id(("filmstrip-slot", idx))
+                    .absolute()
+                    .top(px((FilmstripState::STRIP_HEIGHT - FilmstripState::SLOT_H) * 0.5))
+                    .left(px(left_px))
+                    .w(px(FilmstripState::SLOT_W))
+                    .h(px(FilmstripState::SLOT_H))
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .bg(theme.surface_solid)
+                    .border(border_w)
+                    .border_color(border_color)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate_to(idx, window, cx);
+                    }))
+                    .when_some(thumb, |el, (img, tw, th)| {
+                        el.child(
+                            canvas(
+                                |bounds, _window, _cx| bounds,
+                                move |bounds, _, window, _cx| {
+                                    let bw = bounds.size.width.as_f32();
+                                    let bh = bounds.size.height.as_f32();
+                                    let sw = tw.max(1) as f32;
+                                    let sh = th.max(1) as f32;
+                                    let s = (bw / sw).min(bh / sh);
+                                    let dw = sw * s;
+                                    let dh = sh * s;
+                                    let ox = bounds.origin.x + px((bw - dw) * 0.5);
+                                    let oy = bounds.origin.y + px((bh - dh) * 0.5);
+                                    let target = Bounds::new(point(ox, oy), size(px(dw), px(dh)));
+                                    let _ = window.paint_image(
+                                        bounds,
+                                        target,
+                                        Corners::all(px(4.0)),
+                                        img.clone(),
+                                        0,
+                                        false,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        )
+                    })
+            }))
+            .into_any_element()
+    }
+
     fn render_toast(
         &self,
         toast: &ToastState,
@@ -866,10 +1535,15 @@ impl LumenViewer {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let _ = toast.shown_at;
+        let bottom_px = if self.filmstrip.visible {
+            FilmstripState::STRIP_HEIGHT + 66.0
+        } else {
+            66.0
+        };
         div()
             .id("lumen-toast")
             .absolute()
-            .bottom(px(66.0))
+            .bottom(px(bottom_px))
             .left_0()
             .right_0()
             .flex()
@@ -926,6 +1600,16 @@ impl LumenViewer {
         &self,
         id: &'static str,
         label: &'static str,
+        theme: LumenTheme,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        self.hud_pill_button_owned(id, label.to_string(), theme, on_click)
+    }
+
+    fn hud_pill_button_owned(
+        &self,
+        id: &'static str,
+        label: String,
         theme: LumenTheme,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
@@ -1030,19 +1714,28 @@ impl Render for LumenViewer {
         };
         window.set_client_inset(inset);
 
-        // Flush any GPU sprite atlas drops queued by eviction.
         self.atlas.flush_drops(window);
 
-        // Track viewport logical size and scale factor for exact HiDPI camera math.
         let win_size = window.viewport_size();
         let scale_factor = window.scale_factor();
         let inset_f = inset.as_f32();
         let content_w = (win_size.width.as_f32() - inset_f * 2.0).max(1.0);
         let content_h = (win_size.height.as_f32() - inset_f * 2.0).max(1.0);
-        self.last_viewport_logical = (content_w, content_h);
+        let strip_reserve = if self.filmstrip.visible {
+            FilmstripState::STRIP_HEIGHT
+        } else {
+            0.0
+        };
+        let viewport_h = (content_h - strip_reserve).max(1.0);
+        self.last_window_content_logical = (content_w, content_h);
+        self.last_viewport_logical = (content_w, viewport_h);
         self.last_scale_factor = scale_factor;
 
-        // Fire one-shot callback once the first real decoded frame paints (used by benchmark mode).
+        if self.filmstrip.visible {
+            self.filmstrip.clamp_scroll(self.entries.len(), content_w);
+            self.request_visible_thumbnails();
+        }
+
         if self.active_display.is_some()
             && !self.first_frame_reported
             && let Some(cb) = self.on_first_frame.take()
@@ -1053,22 +1746,47 @@ impl Render for LumenViewer {
             });
         }
 
+        // Collect resident Tier-2 tiles before building the canvas closure.
+        let paint_tiles = self.collect_paint_tiles();
+        let frame_index = self.anim_frame_index;
+        let show_pixel_grid = self.show_pixel_grid;
         let active_draw = self.active_display.as_ref().map(|d| {
             let rect = self
                 .camera
-                .image_rect_logical((content_w, content_h), scale_factor, d.native_size);
-            (d.atlas_entry.image.clone(), rect, d.has_alpha)
+                .image_rect_logical((content_w, viewport_h), scale_factor, d.native_size);
+            let z = self
+                .camera
+                .resolved_zoom((content_w, viewport_h), scale_factor, d.native_size);
+            (d.atlas_entry.image.clone(), rect, d.has_alpha, d.is_vector, z)
         });
 
         let viewport_canvas = canvas(
             |bounds, _window, _cx| bounds,
             move |bounds, _, window, _cx| {
-                if let Some((image, rect, has_alpha)) = active_draw {
-                    paint_active_image(window, bounds, rect, image, has_alpha, &theme);
+                if let Some((image, rect, has_alpha, is_vector, z)) = active_draw {
+                    paint_active_image(
+                        window,
+                        bounds,
+                        rect,
+                        image,
+                        frame_index,
+                        has_alpha,
+                        &paint_tiles,
+                        z,
+                        scale_factor,
+                        is_vector,
+                        show_pixel_grid,
+                        &theme,
+                    );
                 }
             },
         )
         .size_full();
+
+        let filmstrip_el = self
+            .filmstrip
+            .visible
+            .then(|| self.render_filmstrip(theme, content_w, cx));
 
         let inner_content = div()
             .id("lumen-content")
@@ -1108,6 +1826,7 @@ impl Render for LumenViewer {
                             this.last_scale_factor,
                             d.native_size,
                         );
+                        this.sync_tier2_tiles();
                         cx.notify();
                     }
                 } else {
@@ -1172,7 +1891,15 @@ impl Render for LumenViewer {
                 this.maybe_request_higher_res_tier1();
                 cx.notify();
             }))
-            .child(viewport_canvas)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(strip_reserve))
+                    .child(viewport_canvas),
+            )
             .when(self.active_display.is_none() && self.decode_error.is_none(), |el| {
                 el.child(
                     div()
@@ -1229,7 +1956,8 @@ impl Render for LumenViewer {
             })
             .when_some(self.toast.clone(), |el, toast| {
                 el.child(self.render_toast(&toast, theme, cx))
-            });
+            })
+            .when_some(filmstrip_el, |el, strip| el.child(strip));
 
         div()
             .id("lumen-root")
@@ -1290,11 +2018,6 @@ impl Render for LumenViewer {
                     })
             })
             .child(inner_content)
-            .when(!use_csd_frame && !is_maximized_or_fs, |el| {
-                // Keep unused import `rgba` silent-free in case styling changes.
-                let _ = rgba(0);
-                el
-            })
     }
 }
 
