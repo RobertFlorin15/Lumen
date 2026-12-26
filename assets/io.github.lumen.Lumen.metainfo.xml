@@ -13,11 +13,12 @@
       workflows.
     </p>
     <ul>
-      <li>Fast pure-Rust SIMD decoding for JPEG, PNG/APNG, WebP, GIF, SVG/SVGZ, JPEG XL, AVIF, and camera RAW</li>
+      <li>Fast pure-Rust SIMD decoding for JPEG, PNG/APNG, WebP, GIF, SVG/SVGZ, JPEG XL, AVIF, and camera RAW, plus lazy HEIC/HEIF support via system libheif</li>
       <li>Two-tier GPU atlas-aware rendering with 512x512 tiling and optional pixel grid overlay</li>
+      <li>Native Wayland touchpad gestures (pinch-to-zoom, two-finger 2D pan, horizontal swipe navigation)</li>
       <li>Virtualized filmstrip backed by the Freedesktop shared thumbnail cache</li>
       <li>Side-by-side and split-slider Compare Mode with synced pan and zoom</li>
-      <li>Live GPU-painted RGB/Luminance histogram, EXIF inspector, 11x11 color picker, and non-destructive crop export</li>
+      <li>Live GPU-painted RGB/Luminance histogram, EXIF inspector, 11x11 color picker, non-destructive crop export, and native GNOME printing via Print Portal</li>
       <li>Live GNOME desktop color-scheme and accent-color sync via Freedesktop Portals</li>
     </ul>
   </description>
