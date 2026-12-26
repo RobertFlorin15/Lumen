@@ -122,6 +122,7 @@ pub struct GpuAtlasRegistry {
     tick: u64,
     entries: HashMap<AtlasSlotKey, AtlasEntry>,
     pinned: Option<AtlasSlotKey>,
+    pinned_compare: Option<AtlasSlotKey>,
     tiles: HashMap<TileSlotKey, TileAtlasEntry>,
     visible_tiles: HashSet<TileSlotKey>,
     thumbnails: HashMap<ImageKey, ThumbAtlasEntry>,
@@ -142,6 +143,7 @@ impl GpuAtlasRegistry {
             tick: 0,
             entries: HashMap::new(),
             pinned: None,
+            pinned_compare: None,
             tiles: HashMap::new(),
             visible_tiles: HashSet::new(),
             thumbnails: HashMap::new(),
@@ -159,6 +161,11 @@ impl GpuAtlasRegistry {
 
     pub fn pin(&mut self, slot: Option<AtlasSlotKey>) {
         self.pinned = slot;
+        self.evict_over_budget();
+    }
+
+    pub fn pin_compare(&mut self, slot: Option<AtlasSlotKey>) {
+        self.pinned_compare = slot;
         self.evict_over_budget();
     }
 
@@ -295,6 +302,9 @@ impl GpuAtlasRegistry {
             if self.pinned.as_ref() == Some(&slot) {
                 self.pinned = None;
             }
+            if self.pinned_compare.as_ref() == Some(&slot) {
+                self.pinned_compare = None;
+            }
             if let Some(removed) = self.entries.remove(&slot) {
                 self.used_bytes = self.used_bytes.saturating_sub(removed.byte_len);
                 self.pending_drops.push(removed.image);
@@ -325,6 +335,9 @@ impl GpuAtlasRegistry {
         for slot in to_remove {
             if self.pinned.as_ref() == Some(&slot) {
                 self.pinned = None;
+            }
+            if self.pinned_compare.as_ref() == Some(&slot) {
+                self.pinned_compare = None;
             }
             if let Some(removed) = self.entries.remove(&slot) {
                 self.used_bytes = self.used_bytes.saturating_sub(removed.byte_len);
@@ -405,7 +418,9 @@ impl GpuAtlasRegistry {
         let victim = self
             .entries
             .iter()
-            .filter(|(k, _)| self.pinned.as_ref() != Some(*k))
+            .filter(|(k, _)| {
+                self.pinned.as_ref() != Some(*k) && self.pinned_compare.as_ref() != Some(*k)
+            })
             .min_by_key(|(_, v)| v.last_used)
             .map(|(k, _)| k.clone());
         if let Some(k) = victim
@@ -556,5 +571,43 @@ mod tests {
         assert!(reg.get(&s1).is_some());
         assert!(reg.has_thumbnail(&k_thumb));
         assert_eq!(reg.pending_drop_count(), 1);
+    }
+
+    #[test]
+    fn dual_compare_pin_protects_both_images() {
+        let mut reg = GpuAtlasRegistry::new(100);
+        let mk = |name: &str, bytes: usize| {
+            let f = make_frame(2, 2, PixelFormat::Bgra8);
+            let slot = AtlasSlotKey {
+                key: ImageKey::from_path_only(PathBuf::from(name)),
+                transform: TransformState::default(),
+            };
+            let entry = AtlasEntry {
+                image: frame_to_render_image(&f).unwrap(),
+                frame_width: 2,
+                frame_height: 2,
+                native_size: (2, 2),
+                format: ImageFormat::Png,
+                has_alpha: false,
+                is_vector: false,
+                is_raw_preview: false,
+                color_space: ColorSpaceInfo::SRgb,
+                anim_delays: Vec::new(),
+                byte_len: bytes,
+                last_used: 0,
+            };
+            (slot, entry)
+        };
+        let (sa, ea) = mk("a.png", 40);
+        let (sb, eb) = mk("b.png", 40);
+        let (sc, ec) = mk("c.png", 40);
+        reg.insert(sa.clone(), ea, true);
+        reg.insert(sb.clone(), eb, false);
+        reg.pin_compare(Some(sb.clone()));
+        reg.insert(sc.clone(), ec, false);
+
+        assert!(reg.get(&sa).is_some());
+        assert!(reg.get(&sb).is_some());
+        assert!(reg.get(&sc).is_none());
     }
 }

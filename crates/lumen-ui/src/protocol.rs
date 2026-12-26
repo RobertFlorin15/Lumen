@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use lumen_core::{
-    ColorSpaceInfo, DecodedFrame, FolderEntry, ImageFormat, ImageKey, ThumbnailSize, TileCoord,
+    ColorSpaceInfo, CropRect, DecodedFrame, ExifMetadata, ExportFormat, FolderEntry,
+    HistogramData, ImageFormat, ImageKey, PixelSamplePatch, ThumbnailSize, TileCoord,
     TransformState, TrashReceipt,
 };
 
@@ -10,11 +11,17 @@ use crate::theme::ThemeKind;
 /// Commands sent asynchronously from the pure GPUI frontend to the backend orchestrator.
 #[derive(Debug, Clone)]
 pub enum UiCommand {
+    OpenPath(PathBuf),
     Navigate {
         index: usize,
         nav_gen: u64,
         viewport_px: (u32, u32),
         transform: TransformState,
+    },
+    LoadCompareB {
+        key: ImageKey,
+        compare_gen: u64,
+        viewport_px: (u32, u32),
     },
     RequestViewportFrame {
         key: ImageKey,
@@ -39,6 +46,36 @@ pub enum UiCommand {
     RequestThumbnails {
         entries: Vec<FolderEntry>,
         size: ThumbnailSize,
+    },
+    RequestInspectorData {
+        key: ImageKey,
+        nav_gen: u64,
+    },
+    SamplePixels {
+        key: ImageKey,
+        nav_gen: u64,
+        sample_gen: u64,
+        center_x: u32,
+        center_y: u32,
+        side: u32,
+        transform: TransformState,
+    },
+    ExportCrop {
+        key: ImageKey,
+        format: ExportFormat,
+        quality: u8,
+        crop: Option<CropRect>,
+        transform: TransformState,
+    },
+    CopyImageToClipboard {
+        key: ImageKey,
+        transform: TransformState,
+    },
+    CopyFileToClipboard {
+        path: PathBuf,
+    },
+    RevealInFileManager {
+        path: PathBuf,
     },
     TrashCurrent {
         path: PathBuf,
@@ -73,6 +110,16 @@ pub enum BackendEvent {
         color_space: ColorSpaceInfo,
         animation_frames: Option<Vec<DecodedFrame>>,
     },
+    CompareFrameReady {
+        key: ImageKey,
+        compare_gen: u64,
+        frame: DecodedFrame,
+        native_size: (u32, u32),
+        format: ImageFormat,
+        has_alpha: bool,
+        is_vector: bool,
+        color_space: ColorSpaceInfo,
+    },
     TileReady {
         key: ImageKey,
         nav_gen: u64,
@@ -96,6 +143,21 @@ pub enum BackendEvent {
         key: ImageKey,
         frame: DecodedFrame,
     },
+    InspectorReady {
+        key: ImageKey,
+        nav_gen: u64,
+        exif: Box<ExifMetadata>,
+        histogram: Box<HistogramData>,
+    },
+    PixelSampleReady {
+        key: ImageKey,
+        nav_gen: u64,
+        sample_gen: u64,
+        patch: PixelSamplePatch,
+    },
+    ExportCompleted {
+        output_path: PathBuf,
+    },
     DecodeFailed {
         key: ImageKey,
         nav_gen: u64,
@@ -108,5 +170,6 @@ pub enum BackendEvent {
     Restored {
         path: PathBuf,
     },
+    ToastInfo(String),
     ToastError(String),
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui::{Bounds, Corners, Pixels, RenderImage, Window, fill, point, px, rgba, size};
-use lumen_core::PIXEL_GRID_MIN_ZOOM;
+use lumen_core::{PIXEL_GRID_MIN_ZOOM, PixelSamplePatch};
 
 use crate::theme::LumenTheme;
 
@@ -85,7 +85,6 @@ fn paint_pixel_grid(
 
     let first_col = ((vis_l - img_x0) / step_logical).ceil().max(0.0) as usize;
     let last_col = ((vis_r - img_x0) / step_logical).floor().max(0.0) as usize;
-    // Cap lines per axis so extreme edge cases stay comfortably under 8.3 ms/frame.
     let col_step = if last_col.saturating_sub(first_col) > 400 {
         (last_col - first_col) / 400
     } else {
@@ -198,4 +197,272 @@ pub fn paint_active_image(
             theme,
         );
     }
+}
+
+/// Draw descriptor for one side of Compare Mode.
+#[derive(Clone)]
+pub struct CompareDraw {
+    pub image: Arc<RenderImage>,
+    pub rect_local: (f32, f32, f32, f32),
+    pub has_alpha: bool,
+}
+
+/// Paints Compare Mode side-by-side in left/right halves separated by a crisp 2px border.
+pub fn paint_compare_side_by_side(
+    window: &mut Window,
+    viewport_bounds: Bounds<Pixels>,
+    draw_a: Option<CompareDraw>,
+    draw_b: Option<CompareDraw>,
+    theme: &LumenTheme,
+) {
+    let half_w = viewport_bounds.size.width.as_f32() * 0.5;
+    let h = viewport_bounds.size.height.as_f32();
+    let ox = viewport_bounds.origin.x.as_f32();
+    let oy = viewport_bounds.origin.y.as_f32();
+
+    let left_clip = Bounds::new(point(px(ox), px(oy)), size(px(half_w), px(h)));
+    let right_clip = Bounds::new(point(px(ox + half_w), px(oy)), size(px(half_w), px(h)));
+
+    if let Some(a) = draw_a {
+        let img_bounds = Bounds::new(
+            point(px(ox + a.rect_local.0), px(oy + a.rect_local.1)),
+            size(px(a.rect_local.2), px(a.rect_local.3)),
+        );
+        let vis = left_clip.intersect(&img_bounds);
+        if vis.size.width > Pixels::ZERO && vis.size.height > Pixels::ZERO {
+            if a.has_alpha {
+                paint_alpha_checkerboard(window, vis, theme);
+            }
+            let _ = window.paint_image(left_clip, img_bounds, Corners::default(), a.image, 0, false);
+        }
+    }
+    if let Some(b) = draw_b {
+        let img_bounds = Bounds::new(
+            point(px(ox + half_w + b.rect_local.0), px(oy + b.rect_local.1)),
+            size(px(b.rect_local.2), px(b.rect_local.3)),
+        );
+        let vis = right_clip.intersect(&img_bounds);
+        if vis.size.width > Pixels::ZERO && vis.size.height > Pixels::ZERO {
+            if b.has_alpha {
+                paint_alpha_checkerboard(window, vis, theme);
+            }
+            let _ = window.paint_image(right_clip, img_bounds, Corners::default(), b.image, 0, false);
+        }
+    }
+
+    // Center divider.
+    window.paint_quad(fill(
+        Bounds::new(point(px(ox + half_w - 1.0), px(oy)), size(px(2.0), px(h))),
+        theme.border,
+    ));
+}
+
+/// Paints Compare Mode as an A|B split slider clipped directly on GPU without CPU masking.
+pub fn paint_compare_split_slider(
+    window: &mut Window,
+    viewport_bounds: Bounds<Pixels>,
+    draw_a: Option<CompareDraw>,
+    draw_b: Option<CompareDraw>,
+    split_fraction: f32,
+    theme: &LumenTheme,
+) {
+    let vw = viewport_bounds.size.width.as_f32();
+    let vh = viewport_bounds.size.height.as_f32();
+    let ox = viewport_bounds.origin.x.as_f32();
+    let oy = viewport_bounds.origin.y.as_f32();
+    let split_x = (vw * split_fraction.clamp(0.05, 0.95)).round();
+
+    let left_clip = Bounds::new(point(px(ox), px(oy)), size(px(split_x), px(vh)));
+    let right_clip = Bounds::new(
+        point(px(ox + split_x), px(oy)),
+        size(px((vw - split_x).max(0.0)), px(vh)),
+    );
+
+    if let Some(a) = draw_a {
+        let img_bounds = Bounds::new(
+            point(px(ox + a.rect_local.0), px(oy + a.rect_local.1)),
+            size(px(a.rect_local.2), px(a.rect_local.3)),
+        );
+        let vis = left_clip.intersect(&img_bounds);
+        if vis.size.width > Pixels::ZERO && vis.size.height > Pixels::ZERO {
+            if a.has_alpha {
+                paint_alpha_checkerboard(window, vis, theme);
+            }
+            let _ = window.paint_image(left_clip, img_bounds, Corners::default(), a.image, 0, false);
+        }
+    }
+    if let Some(b) = draw_b {
+        let img_bounds = Bounds::new(
+            point(px(ox + b.rect_local.0), px(oy + b.rect_local.1)),
+            size(px(b.rect_local.2), px(b.rect_local.3)),
+        );
+        let vis = right_clip.intersect(&img_bounds);
+        if vis.size.width > Pixels::ZERO && vis.size.height > Pixels::ZERO {
+            if b.has_alpha {
+                paint_alpha_checkerboard(window, vis, theme);
+            }
+            let _ = window.paint_image(right_clip, img_bounds, Corners::default(), b.image, 0, false);
+        }
+    }
+
+    // Accent split divider + circular grab knob.
+    let line_x = ox + split_x - 1.0;
+    window.paint_quad(fill(
+        Bounds::new(point(px(line_x), px(oy)), size(px(2.0), px(vh))),
+        theme.accent,
+    ));
+    let knob = 26.0_f32;
+    let knob_bounds = Bounds::new(
+        point(px(ox + split_x - knob * 0.5), px(oy + vh * 0.5 - knob * 0.5)),
+        size(px(knob), px(knob)),
+    );
+    window.paint_quad(gpui::quad(
+        knob_bounds,
+        Corners::all(px(knob * 0.5)),
+        theme.accent,
+        gpui::Edges::all(px(2.0)),
+        theme.surface_solid,
+        gpui::BorderStyle::Solid,
+    ));
+}
+
+/// Paints the dimmed crop mask, rule-of-thirds guides, accent border, and 8 drag handles.
+pub fn paint_crop_overlay(
+    window: &mut Window,
+    viewport_bounds: Bounds<Pixels>,
+    crop_rect_local: (f32, f32, f32, f32),
+    theme: &LumenTheme,
+) {
+    let ox = viewport_bounds.origin.x.as_f32();
+    let oy = viewport_bounds.origin.y.as_f32();
+    let vw = viewport_bounds.size.width.as_f32();
+    let vh = viewport_bounds.size.height.as_f32();
+    let (rx, ry, rw, rh) = crop_rect_local;
+    let cx = ox + rx;
+    let cy = oy + ry;
+
+    let mask = rgba(0x0000008A);
+    // Top, bottom, left, right dimmed regions.
+    if ry > 0.0 {
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox), px(oy)), size(px(vw), px(ry))),
+            mask,
+        ));
+    }
+    let bot_y = cy + rh;
+    let bot_h = (oy + vh - bot_y).max(0.0);
+    if bot_h > 0.0 {
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox), px(bot_y)), size(px(vw), px(bot_h))),
+            mask,
+        ));
+    }
+    if rx > 0.0 {
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox), px(cy)), size(px(rx), px(rh))),
+            mask,
+        ));
+    }
+    let right_x = cx + rw;
+    let right_w = (ox + vw - right_x).max(0.0);
+    if right_w > 0.0 {
+        window.paint_quad(fill(
+            Bounds::new(point(px(right_x), px(cy)), size(px(right_w), px(rh))),
+            mask,
+        ));
+    }
+
+    // Rule of thirds lines.
+    let guide = rgba(0xFFFFFF45);
+    for t in [1.0_f32 / 3.0, 2.0 / 3.0] {
+        window.paint_quad(fill(
+            Bounds::new(point(px(cx + rw * t), px(cy)), size(px(1.0), px(rh))),
+            guide,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(px(cx), px(cy + rh * t)), size(px(rw), px(1.0))),
+            guide,
+        ));
+    }
+
+    // Outer 2px accent border.
+    let border_b = Bounds::new(point(px(cx), px(cy)), size(px(rw), px(rh)));
+    window.paint_quad(gpui::outline(border_b, theme.accent, gpui::BorderStyle::Solid));
+    let inner_b = Bounds::new(
+        point(px(cx + 1.0), px(cy + 1.0)),
+        size(px((rw - 2.0).max(0.0)), px((rh - 2.0).max(0.0))),
+    );
+    window.paint_quad(gpui::outline(inner_b, theme.accent, gpui::BorderStyle::Solid));
+
+    // 8 corner and edge handles.
+    let hs = 8.0_f32;
+    let hh = hs * 0.5;
+    let pts = [
+        (cx, cy),
+        (cx + rw * 0.5, cy),
+        (cx + rw, cy),
+        (cx, cy + rh * 0.5),
+        (cx + rw, cy + rh * 0.5),
+        (cx, cy + rh),
+        (cx + rw * 0.5, cy + rh),
+        (cx + rw, cy + rh),
+    ];
+    for (hx, hy) in pts {
+        window.paint_quad(gpui::quad(
+            Bounds::new(point(px(hx - hh), px(hy - hh)), size(px(hs), px(hs))),
+            Corners::all(px(2.0)),
+            theme.accent_text,
+            gpui::Edges::all(px(1.5)),
+            theme.accent,
+            gpui::BorderStyle::Solid,
+        ));
+    }
+}
+
+/// Paints the magnified 11×11 Color Picker loupe grid with center pixel crosshair highlight.
+pub fn paint_loupe_grid(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    patch: &PixelSamplePatch,
+    theme: &LumenTheme,
+) {
+    let side = patch.side.max(1) as usize;
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let cell_w = bounds.size.width.as_f32() / side as f32;
+    let cell_h = bounds.size.height.as_f32() / side as f32;
+    let center = side / 2;
+
+    for r in 0..side {
+        for c in 0..side {
+            let idx = r * side + c;
+            let [cr, cg, cb, ca] = patch.pixels.get(idx).copied().unwrap_or([0, 0, 0, 0]);
+            let cell_bounds = Bounds::new(
+                point(px(ox + c as f32 * cell_w), px(oy + r as f32 * cell_h)),
+                size(px(cell_w), px(cell_h)),
+            );
+            if ca < 255 {
+                let bg = if (r + c) & 1 == 0 {
+                    theme.checker_a
+                } else {
+                    theme.checker_b
+                };
+                window.paint_quad(fill(cell_bounds, bg));
+            }
+            if ca > 0 {
+                let hex = ((cr as u32) << 24)
+                    | ((cg as u32) << 16)
+                    | ((cb as u32) << 8)
+                    | (ca as u32);
+                window.paint_quad(fill(cell_bounds, rgba(hex)));
+            }
+        }
+    }
+
+    // Center pixel crosshair frame.
+    let target = Bounds::new(
+        point(px(ox + center as f32 * cell_w), px(oy + center as f32 * cell_h)),
+        size(px(cell_w), px(cell_h)),
+    );
+    window.paint_quad(gpui::outline(target, theme.accent, gpui::BorderStyle::Solid));
 }
