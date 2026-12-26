@@ -136,6 +136,11 @@ Lumen ships built-in inspection and export workflows without leaving the viewer:
 - **Permanent Save (`Ctrl+S`)**: losslessly patches JPEG EXIF Orientation (`0x0112`) without re-encoding DCT data (or exports a clean non-destructive copy for other formats / crops / markup).
 - **Photo Culling & Triage**: persistent XDG `user.xdg.tags` flags (`M` Pick, `X` Reject, `U` Unflag) and star ratings (`Alt+0`…`Alt+5`), live Grid filter (`All / Picked / Rejected / Rated`), and batch `Trash Rejected` / `Copy Picked`.
 
+### Smart Local Tools (`v0.4.0`)
+- **Offline QR Code Detection**: pure-Rust `rqrr` detector running post-first-frame on `P2Metadata` workers; shows a non-intrusive floating **QR Pill** with one-click `Copy`, `Open` (for `http(s)` links), and `×` dismiss. Toggle via `auto_detect_qr` in `config.toml`.
+- **Lazy Local OCR (`Ctrl+T`)**: runs offline `tesseract` (preferring `eng+ron`, then `eng`) only when invoked and copies extracted text directly to the clipboard — zero startup cost and actionable install hint if `tesseract-ocr` is absent.
+- **Burst Similarity Finder (`Ctrl+Shift+D`)**: computes 64-bit perceptual `dHash` across the current folder on a background thread (`lumen-similar`) and opens **Compare Mode** automatically against the closest shot (Hamming distance `≤ 12`).
+
 ### Non-Destructive Quick Crop (`Ctrl+E`) & Native Print (`Ctrl+P`)
 - Non-destructive **Quick Crop** overlay with aspect presets and copy export in **PNG**, **JPEG**, or **WebP** with configurable quality (`Enter` to export copy).
 - Native **GNOME Print Portal** integration (`Ctrl+P` or header Print button) backed by a pure-Rust **PDF 1.4 generator** running off the UI thread.
@@ -160,6 +165,12 @@ cargo run --release -p lumen-app -- ~/Pictures/sample.jpg
 # Open multiple selected files directly into Compare Mode
 cargo run --release -p lumen-app -- --compare ~/Pictures/a.jpg ~/Pictures/b.jpg
 
+# Forward to an already-running Lumen window (single-instance IPC)
+lumen --reuse ~/Pictures/next.jpg
+
+# Build a Debian/Ubuntu .deb package in target/
+./scripts/build-deb.sh --build
+
 # Install binary, .desktop (absolute Exec path), AppStream metainfo, and SVG icons to ~/.local
 ./scripts/install.sh
 
@@ -181,6 +192,8 @@ cargo check -p lumen-app --no-default-features --features wayland,cms-qcms
 cargo check -p lumen-app --no-default-features --features wayland,cms-lcms2
 ```
 
+A Flatpak manifest is also provided at [`packaging/flatpak/io.github.lumen.Lumen.yml`](packaging/flatpak/io.github.lumen.Lumen.yml).
+
 ## Configuration
 
 Optional zero-dependency TOML config at `~/.config/lumen/config.toml`:
@@ -193,6 +206,8 @@ slideshow_interval_secs = 4
 checkerboard_style = "default" # "default" | "subtle" | "high-contrast" | "solid"
 ram_budget_mib = 384
 gpu_budget_mib = 128
+single_instance = false
+auto_detect_qr = true
 ```
 
 ## Keybindings
@@ -227,8 +242,10 @@ gpu_budget_mib = 128
 | Set as Wallpaper | `Ctrl+Shift+W` |
 | Move to XDG Trash / Undo restore | `Delete`, `Ctrl+Z` |
 | Print image (GNOME Print Portal) | `Ctrl+P` |
-| Copy hex (Picker) or transformed PNG | `Ctrl+C` |
-| Copy file URI / Reveal in file manager | `Ctrl+Shift+C`, `Ctrl+Shift+R` |
+| Copy hex (Picker), image (PNG), or file URI | `Ctrl+C`, `Ctrl+Shift+C` |
+| Copy text via local OCR | `Ctrl+T` |
+| Find similar burst shots (Compare) | `Ctrl+Shift+D` |
+| Reveal in file manager | `Ctrl+Shift+R` |
 | Exit active mode / fullscreen / Close window | `Esc`, `Ctrl+W` |
 
 ## Testing

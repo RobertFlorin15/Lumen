@@ -1,0 +1,38 @@
+id: io.github.lumen.Lumen
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: lumen
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=xdg-pictures:rw
+  - --filesystem=xdg-download:ro
+  - --filesystem=xdg-cache/thumbnails:rw
+  - --filesystem=xdg-config/lumen:rw
+  - --talk-name=org.freedesktop.FileManager1
+  - --talk-name=org.freedesktop.portal.Desktop
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/lumen/cargo
+
+modules:
+  - name: lumen
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline --locked -p lumen-app
+      - install -Dm755 target/release/lumen /app/bin/lumen
+      - install -Dm644 assets/io.github.lumen.Lumen.desktop /app/share/applications/io.github.lumen.Lumen.desktop
+      - install -Dm644 assets/io.github.lumen.Lumen.metainfo.xml /app/share/metainfo/io.github.lumen.Lumen.metainfo.xml
+      - install -Dm644 assets/icons/io.github.lumen.Lumen.svg /app/share/icons/hicolor/scalable/apps/io.github.lumen.Lumen.svg
+      - install -Dm644 assets/icons/io.github.lumen.Lumen-symbolic.svg /app/share/icons/hicolor/symbolic/apps/io.github.lumen.Lumen-symbolic.svg
+    sources:
+      - type: dir
+        path: ../..

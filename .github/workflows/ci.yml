@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev \
+            libfontconfig1-dev desktop-file-utils appstream
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify pure GPUI lumen-ui boundary
+        run: |
+          DEPS="$(cargo tree -p lumen-ui --depth 1 --prefix none | tail -n +2 | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+          echo "lumen-ui direct deps: $DEPS"
+          test "$DEPS" = "flume gpui image lumen-core smallvec"
+
+      - name: Clippy matrix
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p lumen-decode --no-default-features --all-targets -- -D warnings
+          cargo clippy -p lumen-decode --features formats-full --all-targets -- -D warnings
+
+      - name: Unit & integration tests
+        run: cargo test --workspace
+
+      - name: Validate desktop & AppStream metadata
+        run: |
+          desktop-file-validate assets/io.github.lumen.Lumen.desktop
+          appstreamcli validate --no-net assets/io.github.lumen.Lumen.metainfo.xml
+
+      - name: Build release & .deb package
+        run: |
+          cargo build --release
+          ./scripts/build-deb.sh
+          dpkg-deb -I target/lumen_*.deb

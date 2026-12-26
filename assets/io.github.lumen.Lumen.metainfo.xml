@@ -37,6 +37,11 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.0" date="2026-12-26">
+      <description>
+        <p>Smart Local Tools, Fast Single-Instance IPC and Packaging release: pure-Rust QR code detection (rqrr) with floating Copy/Open pill, optional lazy offline OCR (Ctrl+T via tesseract-ocr), perceptual 64-bit dHash burst similarity finder (Ctrl+Shift+D) opening Compare Mode automatically, Unix domain socket single-instance hand-off (--reuse / single_instance config), Debian .deb build script, Flatpak manifest, and GitHub Actions CI.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-26">
       <description>
         <p>Screenshot Markup and Pro Photography release: non-destructive vector/blur/text annotations (Arrow, Rect, Line, Highlight, Blur, Text) baked into clipboard copy and export, lossless JPEG EXIF Orientation saving (Ctrl+S), extended EXIF with GPS OpenStreetMap links and raw tag browser, XDG xattr photo culling (Pick/Reject/Stars + batch trash/copy), animation speed and frame export, multi-page TIFF stepping, and Radiance HDR / OpenEXR ACES tone-mapping.</p>
