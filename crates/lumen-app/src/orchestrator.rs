@@ -74,9 +74,17 @@ enum DecodeTask {
         quality: u8,
         crop: Option<CropRect>,
         transform: TransformState,
+        annotations: Vec<lumen_core::AnnotationItem>,
+        strip_metadata: bool,
     },
     CopyImageToClipboard {
         key: ImageKey,
+        transform: TransformState,
+        annotations: Vec<lumen_core::AnnotationItem>,
+    },
+    ExportAnimationFrame {
+        key: ImageKey,
+        frame_index: usize,
         transform: TransformState,
     },
     WarmNeighbor {
@@ -575,6 +583,8 @@ impl DecodePool {
                 quality,
                 crop,
                 transform,
+                annotations,
+                strip_metadata,
             } => {
                 let asset = if let Some(cached) = cache.get(&key) {
                     cached
@@ -604,6 +614,8 @@ impl DecodePool {
                     quality,
                     crop,
                     transform,
+                    annotations,
+                    strip_metadata,
                 };
                 match decoder.export_crop(asset.source.as_ref(), &req) {
                     Ok(()) => {
@@ -616,7 +628,11 @@ impl DecodePool {
                     }
                 }
             }
-            DecodeTask::CopyImageToClipboard { key, transform } => {
+            DecodeTask::CopyImageToClipboard {
+                key,
+                transform,
+                annotations,
+            } => {
                 let asset = if let Some(cached) = cache.get(&key) {
                     cached
                 } else {
@@ -637,7 +653,7 @@ impl DecodePool {
                         }
                     }
                 };
-                match decoder.encode_png_bytes(asset.source.as_ref(), transform) {
+                match decoder.encode_png_bytes(asset.source.as_ref(), transform, &annotations) {
                     Ok(png) => match interop.copy_to_clipboard(ClipboardPayload::PngBytes(png)) {
                         Ok(()) => {
                             let _ = event_tx.send(BackendEvent::ToastInfo(
@@ -651,6 +667,47 @@ impl DecodePool {
                     Err(e) => {
                         let _ =
                             event_tx.send(BackendEvent::ToastError(format!("Copy failed: {e}")));
+                    }
+                }
+            }
+            DecodeTask::ExportAnimationFrame {
+                key,
+                frame_index,
+                transform,
+            } => {
+                let asset = if let Some(cached) = cache.get(&key) {
+                    cached
+                } else {
+                    let cancel = GenerationTracker::never_cancelled();
+                    let req = DecodeRequest {
+                        key: key.clone(),
+                        target_viewport_px: None,
+                        raw_mode: RawDecodeMode::FullDemosaic,
+                        apply_icc_to_srgb: true,
+                        apply_exif_orientation: true,
+                    };
+                    match decoder.decode(&req, &cancel) {
+                        Ok(d) => Arc::new(d),
+                        Err(e) => {
+                            let _ = event_tx
+                                .send(BackendEvent::ToastError(format!("Frame export failed: {e}")));
+                            return;
+                        }
+                    }
+                };
+                match decoder.export_animation_frame(
+                    asset.source.as_ref(),
+                    frame_index,
+                    transform,
+                    &key.path,
+                ) {
+                    Ok(output_path) => {
+                        cache.refresh_usage(&key);
+                        let _ = event_tx.send(BackendEvent::ExportCompleted { output_path });
+                    }
+                    Err(e) => {
+                        let _ = event_tx
+                            .send(BackendEvent::ToastError(format!("Frame export failed: {e}")));
                     }
                 }
             }
@@ -1272,6 +1329,8 @@ fn run_coordinator(
                 quality,
                 crop,
                 transform,
+                annotations,
+                strip_metadata,
             }) => {
                 let cache = Arc::clone(&cache);
                 let event_tx_c = event_tx.clone();
@@ -1327,6 +1386,8 @@ fn run_coordinator(
                             quality,
                             crop,
                             transform,
+                            annotations,
+                            strip_metadata,
                         };
                         match decoder.export_crop(asset.source.as_ref(), &req) {
                             Ok(()) => {
@@ -1340,6 +1401,159 @@ fn run_coordinator(
                             }
                         }
                     });
+            }
+            CoordMsg::Ui(UiCommand::SavePermanent {
+                key,
+                format,
+                quality,
+                crop,
+                transform,
+                annotations,
+                strip_metadata,
+            }) => {
+                if format == ImageFormat::Jpeg
+                    && crop.is_none()
+                    && annotations.is_empty()
+                    && transform != TransformState::default()
+                {
+                    let cache_c = Arc::clone(&cache);
+                    let event_tx_c = event_tx.clone();
+                    let pool_c = Arc::clone(&pool);
+                    let gens_c = Arc::clone(&generations);
+                    let vp = active_viewport;
+                    let path = key.path.clone();
+                    let _ = thread::Builder::new()
+                        .name("lumen-save-lossless".into())
+                        .spawn(move || {
+                            match LumenDecoder::save_lossless_jpeg_orientation(&path, transform) {
+                                Ok(_) => {
+                                    cache_c.invalidate(&key);
+                                    let new_key = key_for_path(&path);
+                                    let new_gen = gens_c.next_nav();
+                                    let _ = event_tx_c.send(BackendEvent::SaveCompleted(
+                                        lumen_core::SaveOutcome::LosslessExifPatched(path),
+                                    ));
+                                    pool_c.submit(
+                                        JobPriority::P0Critical,
+                                        DecodeTask::LoadActive {
+                                            key: new_key,
+                                            nav_gen: new_gen,
+                                            viewport_px: vp,
+                                            transform: TransformState::default(),
+                                            high_quality: true,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = event_tx_c.send(BackendEvent::ToastError(format!(
+                                        "Lossless save failed: {e}"
+                                    )));
+                                }
+                            }
+                        });
+                } else {
+                    let out_fmt = match format {
+                        ImageFormat::Jpeg => ExportFormat::Jpeg,
+                        ImageFormat::WebP => ExportFormat::WebP,
+                        _ => ExportFormat::Png,
+                    };
+                    pool.submit(
+                        JobPriority::P1Interactive,
+                        DecodeTask::ExportCrop {
+                            key,
+                            format: out_fmt,
+                            quality,
+                            crop,
+                            transform,
+                            annotations,
+                            strip_metadata,
+                        },
+                    );
+                }
+            }
+            CoordMsg::Ui(UiCommand::ExportAnimationFrame {
+                key,
+                frame_index,
+                transform,
+            }) => {
+                pool.submit(
+                    JobPriority::P1Interactive,
+                    DecodeTask::ExportAnimationFrame {
+                        key,
+                        frame_index,
+                        transform,
+                    },
+                );
+            }
+            CoordMsg::Ui(UiCommand::OpenExternalUrl(url)) => {
+                if let Err(e) = interop.open_external_url(&url) {
+                    let _ = event_tx.send(BackendEvent::ToastError(e.to_string()));
+                }
+            }
+            CoordMsg::Ui(UiCommand::SetPhotoTriage { path, triage }) => {
+                if let Err(e) = interop.write_photo_triage(&path, triage) {
+                    let _ = event_tx.send(BackendEvent::ToastError(e.to_string()));
+                }
+            }
+            CoordMsg::Ui(UiCommand::LoadFolderTriage(paths)) => {
+                let event_tx_c = event_tx.clone();
+                let _ = thread::Builder::new()
+                    .name("lumen-triage-scan".into())
+                    .spawn(move || {
+                        let interop = LinuxDesktopInterop::new();
+                        let loaded: Vec<(PathBuf, lumen_core::PhotoTriage)> = paths
+                            .into_iter()
+                            .filter_map(|p| {
+                                let t = interop.read_photo_triage(&p);
+                                (!t.is_empty()).then_some((p, t))
+                            })
+                            .collect();
+                        if !loaded.is_empty() {
+                            let _ = event_tx_c.send(BackendEvent::FolderTriageLoaded(loaded));
+                        }
+                    });
+            }
+            CoordMsg::Ui(UiCommand::TrashBatch(paths)) => {
+                let mut count = 0usize;
+                for p in &paths {
+                    if interop.move_to_trash(p).is_ok() {
+                        cache.invalidate(&key_for_path(p));
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    if let Some(ref mut exp) = explicit_files {
+                        exp.retain(|p| !paths.contains(p));
+                        entries.retain(|e| !paths.contains(&e.path));
+                    } else if let Some(ref dir) = target_dir
+                        && let Ok(list) = folder_source.list_directory(dir, current_sort)
+                    {
+                        entries = list;
+                    }
+                    active_index = if entries.is_empty() {
+                        None
+                    } else {
+                        Some(active_index.unwrap_or(0).min(entries.len() - 1))
+                    };
+                    let _ = event_tx.send(BackendEvent::FolderUpdated {
+                        entries: entries.clone(),
+                        active_index,
+                    });
+                    let _ = event_tx.send(BackendEvent::BatchTrashed { count });
+                }
+            }
+            CoordMsg::Ui(UiCommand::CopyFilesToClipboard(paths)) => {
+                let n = paths.len();
+                match interop.copy_to_clipboard(ClipboardPayload::FileUris(paths)) {
+                    Ok(()) => {
+                        let _ = event_tx.send(BackendEvent::ToastInfo(format!(
+                            "Copied {n} picked photo(s) to clipboard"
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = event_tx.send(BackendEvent::ToastError(e.to_string()));
+                    }
+                }
             }
             CoordMsg::Ui(UiCommand::SetAsWallpaper { path }) => {
                 let event_tx_c = event_tx.clone();
@@ -1604,6 +1818,8 @@ fn run_coordinator(
                 quality,
                 crop,
                 transform,
+                annotations,
+                strip_metadata,
             }) => {
                 pool.submit(
                     JobPriority::P1Interactive,
@@ -1613,13 +1829,23 @@ fn run_coordinator(
                         quality,
                         crop,
                         transform,
+                        annotations,
+                        strip_metadata,
                     },
                 );
             }
-            CoordMsg::Ui(UiCommand::CopyImageToClipboard { key, transform }) => {
+            CoordMsg::Ui(UiCommand::CopyImageToClipboard {
+                key,
+                transform,
+                annotations,
+            }) => {
                 pool.submit(
                     JobPriority::P1Interactive,
-                    DecodeTask::CopyImageToClipboard { key, transform },
+                    DecodeTask::CopyImageToClipboard {
+                        key,
+                        transform,
+                        annotations,
+                    },
                 );
             }
             CoordMsg::Ui(UiCommand::PrintImage { key, transform }) => {
