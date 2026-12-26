@@ -28,9 +28,15 @@ use crate::bgra::{
 };
 use crate::cms::apply_icc_if_needed;
 use crate::exif::{parse_exif, read_orientation};
+use crate::resize::{resize_u8x3, resize_u8x4};
 use crate::tile_source::{
-    AnimatedTileSource, LazyJpegTileSource, RasterTileSource, fit_within_bounds,
+    AnimatedTileSource, LazyJpegTileSource, LazyRasterTileSource, RasterTileSource,
+    fit_within_bounds,
 };
+
+/// Uncompressed BGRA byte threshold (> 16 MiB = > 4 MP) above which compressed static rasters
+/// keep only a viewport preview + compressed bytes until zoomed/tiled/sampled.
+const LAZY_RASTER_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 struct ZuneCancel(CancellationToken);
 
@@ -78,6 +84,292 @@ pub(crate) fn decode_full_jpeg_oriented(
     let (raw_w, raw_h, raw_bgra, _has_alpha, _cs) = LumenDecoder::decode_jpeg_bgra(bytes, apply_icc)?;
     let (nw, nh, oriented) = apply_exif_orientation_bgra(raw_w, raw_h, raw_bgra, orientation);
     Ok((nw, nh, oriented))
+}
+
+/// Decodes a static non-JPEG raster at full native resolution and applies ICC + EXIF orientation.
+pub(crate) fn decode_full_raster_oriented(
+    format: ImageFormat,
+    bytes: &[u8],
+    orientation: ExifOrientation,
+    apply_icc: bool,
+) -> Result<(u32, u32, Vec<u8>, bool), LumenError> {
+    let (raw_w, raw_h, raw_bgra, has_alpha) = match format {
+        ImageFormat::Png => {
+            let (w, h, b, a, _) = LumenDecoder::decode_png_bgra(bytes, apply_icc)?;
+            (w, h, b, a)
+        }
+        ImageFormat::WebP => {
+            let (w, h, b, a, _) = LumenDecoder::decode_webp_bgra(bytes, apply_icc)?;
+            (w, h, b, a)
+        }
+        #[cfg(feature = "avif")]
+        ImageFormat::Avif => {
+            let (w, h, b, a, _) = crate::avif::decode_avif_bgra(
+                bytes,
+                apply_icc,
+                &lumen_core::GenerationTracker::never_cancelled(),
+            )?;
+            (w, h, b, a)
+        }
+        #[cfg(feature = "jxl")]
+        ImageFormat::Jxl => {
+            let mut jxl = crate::jxl::decode_jxl_bgra(
+                bytes,
+                apply_icc,
+                &lumen_core::GenerationTracker::never_cancelled(),
+            )?;
+            let first = Arc::unwrap_or_clone(jxl.frames.swap_remove(0).pixels);
+            // jxl-oxide already applies container orientation.
+            return Ok((jxl.width, jxl.height, first, jxl.has_alpha));
+        }
+        _ => LumenDecoder::decode_fallback_bgra(bytes)?,
+    };
+    let (nw, nh, oriented) = apply_exif_orientation_bgra(raw_w, raw_h, raw_bgra, orientation);
+    Ok((nw, nh, oriented, has_alpha))
+}
+
+fn should_use_lazy_raster(raw_w: u32, raw_h: u32, compressed_len: usize) -> bool {
+    let Some(full_bytes) = (raw_w as usize)
+        .checked_mul(raw_h as usize)
+        .and_then(|p| p.checked_mul(4))
+    else {
+        return false;
+    };
+    full_bytes > LAZY_RASTER_THRESHOLD_BYTES && compressed_len < full_bytes / 2
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lazy_raster_asset(
+    key: ImageKey,
+    format: ImageFormat,
+    compressed_bytes: Vec<u8>,
+    native_width: u32,
+    native_height: u32,
+    orientation: ExifOrientation,
+    has_alpha: bool,
+    color_space: ColorSpaceInfo,
+    apply_icc: bool,
+    preview_width: u32,
+    preview_height: u32,
+    preview_bgra: Vec<u8>,
+) -> DecodedAsset {
+    let preview_arc = Arc::new(preview_bgra);
+    let initial_frame = Some(DecodedFrame {
+        width: preview_width,
+        height: preview_height,
+        format: PixelFormat::Bgra8,
+        pixels: Arc::clone(&preview_arc),
+        delay: None,
+    });
+    let source = Arc::new(LazyRasterTileSource::new(
+        Arc::new(compressed_bytes),
+        format,
+        native_width,
+        native_height,
+        orientation,
+        has_alpha,
+        apply_icc,
+        preview_width,
+        preview_height,
+        preview_arc,
+    ));
+    DecodedAsset {
+        key,
+        info: ProbeInfo {
+            format,
+            native_width,
+            native_height,
+            orientation,
+            has_alpha,
+            is_animated: false,
+            color_space,
+            is_raw_preview_available: false,
+        },
+        source,
+        initial_frame,
+    }
+}
+
+fn try_decode_lazy_png(
+    req: &DecodeRequest,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+) -> Result<Option<DecodedAsset>, LumenError> {
+    let Some((tw, th)) = req.target_viewport_px else {
+        return Ok(None);
+    };
+    let options = DecoderOptions::new_fast().png_set_strip_to_8bit(true);
+    let mut decoder = PngDecoder::new_with_options(Cursor::new(bytes), options);
+    if decoder.decode_headers().is_err() {
+        return Ok(None);
+    }
+    let Some((raw_w_usz, raw_h_usz)) = decoder.dimensions() else {
+        return Ok(None);
+    };
+    let raw_w = raw_w_usz as u32;
+    let raw_h = raw_h_usz as u32;
+    if !should_use_lazy_raster(raw_w, raw_h, bytes.len()) {
+        return Ok(None);
+    }
+    let Some(colorspace) = decoder.colorspace() else {
+        return Ok(None);
+    };
+    if !matches!(colorspace, ColorSpace::RGB | ColorSpace::RGBA) {
+        return Ok(None);
+    }
+    let icc = decoder.info().and_then(|i| i.icc_profile.clone());
+    let orientation = if req.apply_exif_orientation {
+        read_orientation(bytes)
+    } else {
+        ExifOrientation::Normal
+    };
+    let (native_width, native_height) = orientation.oriented_dimensions(raw_w, raw_h);
+    let (fit_w, fit_h) = fit_within_bounds(native_width, native_height, tw, th);
+    let (pre_w, pre_h) = if orientation.swaps_axes() {
+        (fit_h.min(raw_w), fit_w.min(raw_h))
+    } else {
+        (fit_w.min(raw_w), fit_h.min(raw_h))
+    };
+    if pre_w >= raw_w && pre_h >= raw_h {
+        return Ok(None);
+    }
+    if cancel.is_cancelled() {
+        return Err(LumenError::Cancelled);
+    }
+    let Ok(raw) = decoder.decode_raw() else {
+        return Ok(None);
+    };
+    if cancel.is_cancelled() {
+        return Err(LumenError::Cancelled);
+    }
+
+    let (mut preview_bgra, has_alpha) = match colorspace {
+        ColorSpace::RGB => {
+            if raw.len() != raw_w_usz * raw_h_usz * 3 {
+                return Ok(None);
+            }
+            let resized_rgb = resize_u8x3(raw_w, raw_h, &raw, pre_w, pre_h, true)?;
+            drop(raw);
+            (rgb_to_bgra(&resized_rgb), false)
+        }
+        ColorSpace::RGBA => {
+            if raw.len() != raw_w_usz * raw_h_usz * 4 {
+                return Ok(None);
+            }
+            let has_alpha = raw.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
+            let mut resized = resize_u8x4(raw_w, raw_h, &raw, pre_w, pre_h, true, has_alpha)?;
+            drop(raw);
+            swap_rb_in_place(&mut resized);
+            (resized, has_alpha)
+        }
+        _ => return Ok(None),
+    };
+
+    if cancel.is_cancelled() {
+        return Err(LumenError::Cancelled);
+    }
+    let color_space = apply_icc_if_needed(icc.as_deref(), &mut preview_bgra, req.apply_icc_to_srgb);
+    let (pw, ph, oriented_preview) =
+        apply_exif_orientation_bgra(pre_w, pre_h, preview_bgra, orientation);
+
+    Ok(Some(build_lazy_raster_asset(
+        req.key.clone(),
+        ImageFormat::Png,
+        bytes.to_vec(),
+        native_width,
+        native_height,
+        orientation,
+        has_alpha,
+        color_space,
+        req.apply_icc_to_srgb,
+        pw,
+        ph,
+        oriented_preview,
+    )))
+}
+
+fn try_decode_lazy_webp(
+    req: &DecodeRequest,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+) -> Result<Option<DecodedAsset>, LumenError> {
+    let Some((tw, th)) = req.target_viewport_px else {
+        return Ok(None);
+    };
+    let Ok(mut decoder) = WebPDecoder::new(Cursor::new(bytes)) else {
+        return Ok(None);
+    };
+    let (raw_w, raw_h) = decoder.dimensions();
+    if !should_use_lazy_raster(raw_w, raw_h, bytes.len()) {
+        return Ok(None);
+    }
+    let has_alpha = decoder.has_alpha();
+    let icc = decoder.icc_profile().ok().flatten();
+    let Some(buf_size) = decoder.output_buffer_size() else {
+        return Ok(None);
+    };
+    let orientation = if req.apply_exif_orientation {
+        read_orientation(bytes)
+    } else {
+        ExifOrientation::Normal
+    };
+    let (native_width, native_height) = orientation.oriented_dimensions(raw_w, raw_h);
+    let (fit_w, fit_h) = fit_within_bounds(native_width, native_height, tw, th);
+    let (pre_w, pre_h) = if orientation.swaps_axes() {
+        (fit_h.min(raw_w), fit_w.min(raw_h))
+    } else {
+        (fit_w.min(raw_w), fit_h.min(raw_h))
+    };
+    if pre_w >= raw_w && pre_h >= raw_h {
+        return Ok(None);
+    }
+    if cancel.is_cancelled() {
+        return Err(LumenError::Cancelled);
+    }
+    let mut raw = vec![0u8; buf_size];
+    if decoder.read_image(&mut raw).is_err() {
+        return Ok(None);
+    }
+    if cancel.is_cancelled() {
+        return Err(LumenError::Cancelled);
+    }
+
+    let expected_rgb = (raw_w as usize) * (raw_h as usize) * 3;
+    let expected_rgba = (raw_w as usize) * (raw_h as usize) * 4;
+    let mut preview_bgra = if !has_alpha && raw.len() == expected_rgb {
+        let resized_rgb = resize_u8x3(raw_w, raw_h, &raw, pre_w, pre_h, true)?;
+        drop(raw);
+        rgb_to_bgra(&resized_rgb)
+    } else if has_alpha && raw.len() == expected_rgba {
+        let mut resized = resize_u8x4(raw_w, raw_h, &raw, pre_w, pre_h, true, true)?;
+        drop(raw);
+        swap_rb_in_place(&mut resized);
+        resized
+    } else {
+        return Ok(None);
+    };
+
+    if cancel.is_cancelled() {
+        return Err(LumenError::Cancelled);
+    }
+    let color_space = apply_icc_if_needed(icc.as_deref(), &mut preview_bgra, req.apply_icc_to_srgb);
+    let (pw, ph, oriented_preview) =
+        apply_exif_orientation_bgra(pre_w, pre_h, preview_bgra, orientation);
+
+    Ok(Some(build_lazy_raster_asset(
+        req.key.clone(),
+        ImageFormat::WebP,
+        bytes.to_vec(),
+        native_width,
+        native_height,
+        orientation,
+        has_alpha,
+        color_space,
+        req.apply_icc_to_srgb,
+        pw,
+        ph,
+        oriented_preview,
+    )))
 }
 
 /// Pure-Rust SIMD image decoder pipeline (JPEG, PNG/APNG, WebP, GIF, SVG, JXL, AVIF, RAW + fallbacks).
@@ -754,6 +1046,37 @@ impl ImageDecoder for LumenDecoder {
             {
                 let mut jxl = crate::jxl::decode_jxl_bgra(&bytes, req.apply_icc_to_srgb, cancel)?;
                 let is_animated = jxl.frames.len() > 1;
+                if !is_animated
+                    && let Some((tw, th)) = req.target_viewport_px
+                    && should_use_lazy_raster(jxl.width, jxl.height, bytes.len())
+                {
+                    let (fit_w, fit_h) = fit_within_bounds(jxl.width, jxl.height, tw, th);
+                    let first = Arc::unwrap_or_clone(jxl.frames.swap_remove(0).pixels);
+                    let preview = resize_u8x4(
+                        jxl.width,
+                        jxl.height,
+                        &first,
+                        fit_w,
+                        fit_h,
+                        true,
+                        jxl.has_alpha,
+                    )?;
+                    drop(first);
+                    return Ok(build_lazy_raster_asset(
+                        req.key.clone(),
+                        format,
+                        bytes,
+                        jxl.width,
+                        jxl.height,
+                        ExifOrientation::Normal,
+                        jxl.has_alpha,
+                        jxl.color_space,
+                        req.apply_icc_to_srgb,
+                        fit_w,
+                        fit_h,
+                        preview,
+                    ));
+                }
                 let source: Arc<dyn TileSource> = if is_animated {
                     Arc::new(AnimatedTileSource::with_alpha(
                         jxl.width,
@@ -806,6 +1129,28 @@ impl ImageDecoder for LumenDecoder {
                 };
                 let (nw, nh, oriented) =
                     apply_exif_orientation_bgra(rw, rh, rbgra, orientation);
+                if let Some((tw, th)) = req.target_viewport_px
+                    && should_use_lazy_raster(nw, nh, bytes.len())
+                {
+                    let (fit_w, fit_h) = fit_within_bounds(nw, nh, tw, th);
+                    let preview =
+                        resize_u8x4(nw, nh, &oriented, fit_w, fit_h, true, has_alpha)?;
+                    drop(oriented);
+                    return Ok(build_lazy_raster_asset(
+                        req.key.clone(),
+                        format,
+                        bytes,
+                        nw,
+                        nh,
+                        orientation,
+                        has_alpha,
+                        color_space,
+                        req.apply_icc_to_srgb,
+                        fit_w,
+                        fit_h,
+                        preview,
+                    ));
+                }
                 let source = Arc::new(RasterTileSource::with_alpha(nw, nh, oriented, has_alpha));
                 let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
                 return Ok(DecodedAsset {
@@ -869,6 +1214,18 @@ impl ImageDecoder for LumenDecoder {
             }
         }
 
+        // Fast lazy viewport-direct paths for large static PNG / WebP (> 16 MiB uncompressed).
+        if format == ImageFormat::Png
+            && let Some(asset) = try_decode_lazy_png(req, &bytes, cancel)?
+        {
+            return Ok(asset);
+        }
+        if format == ImageFormat::WebP
+            && let Some(asset) = try_decode_lazy_webp(req, &bytes, cancel)?
+        {
+            return Ok(asset);
+        }
+
         // Static raster fast path (JPEG fallback / PNG / WebP / BMP / ICO / TIFF / QOI / TGA).
         let orientation = if req.apply_exif_orientation
             && matches!(
@@ -900,6 +1257,40 @@ impl ImageDecoder for LumenDecoder {
 
         if cancel.is_cancelled() {
             return Err(LumenError::Cancelled);
+        }
+
+        if format != ImageFormat::Jpeg
+            && let Some((tw, th)) = req.target_viewport_px
+            && should_use_lazy_raster(native_width, native_height, bytes.len())
+        {
+            let (fit_w, fit_h) = fit_within_bounds(native_width, native_height, tw, th);
+            let preview = resize_u8x4(
+                native_width,
+                native_height,
+                &oriented_bgra,
+                fit_w,
+                fit_h,
+                true,
+                has_alpha,
+            )?;
+            drop(oriented_bgra);
+            if cancel.is_cancelled() {
+                return Err(LumenError::Cancelled);
+            }
+            return Ok(build_lazy_raster_asset(
+                req.key.clone(),
+                format,
+                bytes,
+                native_width,
+                native_height,
+                orientation,
+                has_alpha,
+                color_space,
+                req.apply_icc_to_srgb,
+                fit_w,
+                fit_h,
+                preview,
+            ));
         }
 
         let source = Arc::new(RasterTileSource::with_alpha(
@@ -1312,5 +1703,50 @@ mod tests {
         let (_, _, _, trans_has_alpha, _) =
             LumenDecoder::decode_png_bgra(&rgba_trans, false).unwrap();
         assert!(trans_has_alpha);
+    }
+
+    #[test]
+    fn lazy_raster_tile_source_decodes_large_png_and_upgrades_on_tile() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("lumen_lazy_png_{nanos}.png"));
+        let rgb_img = image::RgbImage::from_pixel(2200, 2000, image::Rgb([30, 170, 210]));
+        let mut png_bytes = Vec::new();
+        rgb_img
+            .write_to(&mut Cursor::new(&mut png_bytes), ImgFmt::Png)
+            .unwrap();
+        fs::write(&path, &png_bytes).unwrap();
+
+        let req = DecodeRequest::fast_viewport(ImageKey::from_path_only(path.clone()), (640, 400));
+        let asset = LumenDecoder::new()
+            .decode(&req, &GenerationTracker::never_cancelled())
+            .unwrap();
+
+        assert_eq!(asset.source.native_size(), (2200, 2000));
+        let init = asset.initial_frame.as_ref().unwrap();
+        assert_eq!((init.width, init.height), (440, 400));
+        assert!(
+            asset.source.estimated_bytes() < 2 * 1024 * 1024,
+            "expected lazy raster < 2 MiB, got {}",
+            asset.source.estimated_bytes()
+        );
+
+        let tile = asset
+            .source
+            .render_tile(TileCoord {
+                col: 0,
+                row: 0,
+                zoom_bucket_hundredths: 100,
+            })
+            .unwrap();
+        assert_eq!((tile.width, tile.height), (512, 512));
+        assert!(asset.source.estimated_bytes() >= 2200 * 2000 * 4);
+
+        let sample = asset.source.sample_region(12, 12, 1, 1).unwrap();
+        assert_eq!(sample[0], [30, 170, 210, 255]);
+
+        let _ = fs::remove_file(&path);
     }
 }

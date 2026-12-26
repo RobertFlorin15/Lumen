@@ -1,8 +1,8 @@
 use std::sync::{Arc, OnceLock};
 
 use lumen_core::{
-    DecodedFrame, ExifOrientation, LumenError, PixelFormat, RotationQuarter, TIER2_TILE_SIZE,
-    TileCoord, TileSource, TransformState,
+    DecodedFrame, ExifOrientation, ImageFormat, LumenError, PixelFormat, RotationQuarter,
+    TIER2_TILE_SIZE, TileCoord, TileSource, TransformState,
 };
 
 use crate::bgra::apply_transform_bgra;
@@ -205,6 +205,152 @@ impl TileSource for LazyJpegTileSource {
                 transform,
                 high_quality,
                 false,
+            );
+        }
+        self.ensure_full()?
+            .render_viewport_frame(target_w, target_h, transform, high_quality)
+    }
+
+    fn render_tile(&self, coord: TileCoord) -> Result<DecodedFrame, LumenError> {
+        self.ensure_full()?
+            .render_tile_transformed(coord, TransformState::default())
+    }
+
+    fn render_tile_transformed(
+        &self,
+        coord: TileCoord,
+        transform: TransformState,
+    ) -> Result<DecodedFrame, LumenError> {
+        self.ensure_full()?.render_tile_transformed(coord, transform)
+    }
+
+    fn sample_region(&self, x: u32, y: u32, w: u32, h: u32) -> Option<Vec<[u8; 4]>> {
+        self.ensure_full().ok()?.sample_region(x, y, w, h)
+    }
+
+    fn sample_region_transformed(
+        &self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        transform: TransformState,
+    ) -> Option<Vec<[u8; 4]>> {
+        self.ensure_full()
+            .ok()?
+            .sample_region_transformed(x, y, w, h, transform)
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.compressed.len()
+            + self.preview_bgra.len()
+            + self
+                .full
+                .get()
+                .and_then(|r| r.as_ref().ok())
+                .map_or(0, |f| f.estimated_bytes())
+    }
+}
+
+/// Lazy tile source for large compressed static rasters (PNG/WebP/AVIF/JXL/TIFF).
+/// Holds only compressed bytes + a viewport-sized BGRA8 preview until full pixels are needed
+/// for zoom > preview, Tier-2 tiles, or exact pixel sampling.
+pub struct LazyRasterTileSource {
+    compressed: Arc<Vec<u8>>,
+    format: ImageFormat,
+    native_width: u32,
+    native_height: u32,
+    orientation: ExifOrientation,
+    has_alpha: bool,
+    apply_icc: bool,
+    preview_width: u32,
+    preview_height: u32,
+    preview_bgra: Arc<Vec<u8>>,
+    full: OnceLock<Result<RasterTileSource, String>>,
+}
+
+impl LazyRasterTileSource {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        compressed: Arc<Vec<u8>>,
+        format: ImageFormat,
+        native_width: u32,
+        native_height: u32,
+        orientation: ExifOrientation,
+        has_alpha: bool,
+        apply_icc: bool,
+        preview_width: u32,
+        preview_height: u32,
+        preview_bgra: Arc<Vec<u8>>,
+    ) -> Self {
+        Self {
+            compressed,
+            format,
+            native_width,
+            native_height,
+            orientation,
+            has_alpha,
+            apply_icc,
+            preview_width,
+            preview_height,
+            preview_bgra,
+            full: OnceLock::new(),
+        }
+    }
+
+    fn ensure_full(&self) -> Result<&RasterTileSource, LumenError> {
+        let res = self.full.get_or_init(|| {
+            crate::decoder::decode_full_raster_oriented(
+                self.format,
+                &self.compressed,
+                self.orientation,
+                self.apply_icc,
+            )
+            .map(|(nw, nh, bgra, has_alpha)| {
+                RasterTileSource::with_alpha(nw, nh, bgra, has_alpha)
+            })
+            .map_err(|e| e.to_string())
+        });
+        res.as_ref().map_err(|e| LumenError::Decode(e.clone()))
+    }
+}
+
+impl TileSource for LazyRasterTileSource {
+    fn native_size(&self) -> (u32, u32) {
+        (self.native_width, self.native_height)
+    }
+
+    fn tile_size(&self) -> u32 {
+        TIER2_TILE_SIZE
+    }
+
+    fn render_viewport_frame(
+        &self,
+        target_w: u32,
+        target_h: u32,
+        transform: TransformState,
+        high_quality: bool,
+    ) -> Result<DecodedFrame, LumenError> {
+        if let Some(Ok(full)) = self.full.get() {
+            return full.render_viewport_frame(target_w, target_h, transform, high_quality);
+        }
+        let (eff_w, eff_h) = transform.effective_size(self.native_width, self.native_height);
+        let (fit_w, fit_h) = fit_within_bounds(eff_w, eff_h, target_w.max(1), target_h.max(1));
+        let (pre_w, pre_h) = if transform.rotation.swaps_axes() {
+            (fit_h.min(self.native_width), fit_w.min(self.native_height))
+        } else {
+            (fit_w.min(self.native_width), fit_h.min(self.native_height))
+        };
+        if pre_w <= self.preview_width && pre_h <= self.preview_height {
+            return render_bgra_viewport_frame(
+                self.preview_width,
+                self.preview_height,
+                &self.preview_bgra,
+                fit_w,
+                fit_h,
+                transform,
+                high_quality,
+                self.has_alpha,
             );
         }
         self.ensure_full()?
