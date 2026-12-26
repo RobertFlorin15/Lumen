@@ -6,8 +6,9 @@ use gpui::{
     App, Bounds, BoxShadow, ClipboardItem, Context, Corners, CursorStyle, Decorations,
     ExternalPaths, FocusHandle, Focusable, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, ResizeEdge, ScrollDelta, ScrollEvent, Size, StatefulInteractiveElement,
-    Styled, Window, canvas, div, point, prelude::FluentBuilder, px, size, transparent_black,
+    PinchEvent, Pixels, Point, Render, ResizeEdge, ScrollDelta, ScrollEvent, Size,
+    StatefulInteractiveElement, Styled, TouchPhase, Window, canvas, div, point,
+    prelude::FluentBuilder, px, size, transparent_black,
 };
 use lumen_core::{
     ColorSpaceInfo, CompareLayout, CropAspect, ExifMetadata, ExportFormat, FolderEntry,
@@ -98,6 +99,10 @@ pub struct LumenViewer {
     last_requested_tier1: (u32, u32),
     dragging_pan: bool,
     last_drag_pos: Point<Pixels>,
+    pinch_last_scale: f32,
+    touchpad_swipe_accum_x: f32,
+    touchpad_swipe_last_at: Option<Instant>,
+    touchpad_swipe_cooldown_until: Option<Instant>,
     show_pixel_grid: bool,
     anim_frame_index: usize,
     anim_playing: bool,
@@ -157,6 +162,10 @@ impl LumenViewer {
             last_requested_tier1: (0, 0),
             dragging_pan: false,
             last_drag_pos: point(px(0.0), px(0.0)),
+            pinch_last_scale: 1.0,
+            touchpad_swipe_accum_x: 0.0,
+            touchpad_swipe_last_at: None,
+            touchpad_swipe_cooldown_until: None,
             show_pixel_grid: true,
             anim_frame_index: 0,
             anim_playing: true,
@@ -1309,6 +1318,9 @@ impl LumenViewer {
             (true, _, "e") => {
                 self.toggle_crop_mode(cx);
             }
+            (true, false, "p") => {
+                self.trigger_print();
+            }
             (_, _, "enter") if self.crop.active => {
                 self.trigger_export_crop();
             }
@@ -1626,6 +1638,16 @@ impl LumenViewer {
                                     }
                                     cx.notify();
                                 }
+                            }),
+                        ))
+                    })
+                    .when(self.active_display.is_some(), |el| {
+                        el.child(self.hud_pill_button(
+                            "print-btn",
+                            "Print",
+                            theme,
+                            cx.listener(|this, _, _, _| {
+                                this.trigger_print();
                             }),
                         ))
                     })
@@ -2657,6 +2679,15 @@ impl LumenViewer {
             .child(symbol)
     }
 
+    fn trigger_print(&self) {
+        if let Some(key) = self.active_key.clone() {
+            let _ = self.cmd_tx.send(UiCommand::PrintImage {
+                key,
+                transform: self.camera.transform,
+            });
+        }
+    }
+
     fn window_control_button(
         &self,
         id: &'static str,
@@ -3034,31 +3065,84 @@ impl Render for LumenViewer {
                     }
                 }),
             )
-            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
-                let Some(d) = &this.active_display else {
+            .on_pinch(cx.listener(move |this, event: &PinchEvent, _, cx| {
+                let Some(native_size) = this.active_display.as_ref().map(|d| d.native_size) else {
                     return;
                 };
-                let dy = match event.delta {
-                    ScrollDelta::Lines(p) => p.y,
-                    ScrollDelta::Pixels(p) => p.y.as_f32() / 36.0,
-                };
-                if dy.abs() < 1e-4 {
-                    return;
+                match event.phase {
+                    TouchPhase::Started => {
+                        this.pinch_last_scale = 1.0;
+                    }
+                    TouchPhase::Moved => {
+                        let next = (this.pinch_last_scale + event.delta).max(0.05);
+                        let factor = (next / this.pinch_last_scale.max(0.05)).clamp(0.5, 2.0);
+                        this.pinch_last_scale = next;
+                        let local_cursor = (
+                            event.position.x.as_f32() - inset_f,
+                            event.position.y.as_f32() - inset_f,
+                        );
+                        this.camera.zoom_around_cursor(
+                            factor,
+                            local_cursor,
+                            this.last_viewport_logical,
+                            this.last_scale_factor,
+                            native_size,
+                        );
+                        this.maybe_request_higher_res_tier1();
+                        cx.notify();
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        this.pinch_last_scale = 1.0;
+                        this.maybe_request_higher_res_tier1();
+                    }
                 }
-                let factor = (1.15_f32).powf(dy.clamp(-4.0, 4.0));
-                let local_cursor = (
-                    event.position.x.as_f32() - inset_f,
-                    event.position.y.as_f32() - inset_f,
+            }))
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
+                let Some(native_size) = this.active_display.as_ref().map(|d| d.native_size) else {
+                    return;
+                };
+                let now = Instant::now();
+                let action = classify_touchpad_scroll(
+                    event.delta,
+                    event.modifiers.control,
+                    this.camera.fit_mode,
+                    &mut this.touchpad_swipe_accum_x,
+                    &mut this.touchpad_swipe_last_at,
+                    &mut this.touchpad_swipe_cooldown_until,
+                    now,
                 );
-                this.camera.zoom_around_cursor(
-                    factor,
-                    local_cursor,
-                    this.last_viewport_logical,
-                    this.last_scale_factor,
-                    d.native_size,
-                );
-                this.maybe_request_higher_res_tier1();
-                cx.notify();
+                match action {
+                    TouchpadScrollAction::Zoom(factor) => {
+                        let local_cursor = (
+                            event.position.x.as_f32() - inset_f,
+                            event.position.y.as_f32() - inset_f,
+                        );
+                        this.camera.zoom_around_cursor(
+                            factor,
+                            local_cursor,
+                            this.last_viewport_logical,
+                            this.last_scale_factor,
+                            native_size,
+                        );
+                        this.maybe_request_higher_res_tier1();
+                        cx.notify();
+                    }
+                    TouchpadScrollAction::Pan(dx, dy) => {
+                        this.camera.pan_by(
+                            dx,
+                            dy,
+                            this.last_viewport_logical,
+                            this.last_scale_factor,
+                            native_size,
+                        );
+                        this.sync_tier2_tiles();
+                        cx.notify();
+                    }
+                    TouchpadScrollAction::SwipeNav(delta) => {
+                        this.navigate_delta(delta as isize, window, cx);
+                    }
+                    TouchpadScrollAction::None => {}
+                }
             }))
             .child(
                 div()
@@ -3228,4 +3312,150 @@ fn csd_resize_edge(pos: Point<Pixels>, inset: Pixels, size: Size<Pixels>) -> Opt
         return None;
     };
     Some(edge)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TouchpadScrollAction {
+    Zoom(f32),
+    Pan(f32, f32),
+    SwipeNav(i32),
+    None,
+}
+
+fn classify_touchpad_scroll(
+    delta: ScrollDelta,
+    ctrl_held: bool,
+    fit_mode: bool,
+    swipe_accum_x: &mut f32,
+    swipe_last_at: &mut Option<Instant>,
+    swipe_cooldown_until: &mut Option<Instant>,
+    now: Instant,
+) -> TouchpadScrollAction {
+    match delta {
+        ScrollDelta::Lines(p) => {
+            if p.y.abs() < 1e-4 {
+                TouchpadScrollAction::None
+            } else {
+                TouchpadScrollAction::Zoom((1.15_f32).powf(p.y.clamp(-4.0, 4.0)))
+            }
+        }
+        ScrollDelta::Pixels(p) => {
+            let dx = p.x.as_f32();
+            let dy = p.y.as_f32();
+            if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
+                return TouchpadScrollAction::None;
+            }
+            if ctrl_held {
+                if dy.abs() < 1e-4 {
+                    return TouchpadScrollAction::None;
+                }
+                return TouchpadScrollAction::Zoom((1.008_f32).powf(dy.clamp(-120.0, 120.0)));
+            }
+            if !fit_mode {
+                return TouchpadScrollAction::Pan(dx, dy);
+            }
+            if swipe_last_at.is_some_and(|t| now.duration_since(t) > Duration::from_millis(180)) {
+                *swipe_accum_x = 0.0;
+            }
+            *swipe_last_at = Some(now);
+            if dx.abs() > dy.abs() * 1.2 {
+                if swipe_cooldown_until.is_some_and(|until| now < until) {
+                    return TouchpadScrollAction::None;
+                }
+                *swipe_accum_x += dx;
+                if swipe_accum_x.abs() >= 110.0 {
+                    let dir = if *swipe_accum_x < 0.0 { 1 } else { -1 };
+                    *swipe_accum_x = 0.0;
+                    *swipe_cooldown_until = Some(now + Duration::from_millis(260));
+                    return TouchpadScrollAction::SwipeNav(dir);
+                }
+                TouchpadScrollAction::None
+            } else if dy.abs() > dx.abs() * 1.4 {
+                TouchpadScrollAction::Zoom((1.008_f32).powf(dy.clamp(-120.0, 120.0)))
+            } else {
+                TouchpadScrollAction::None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod touchpad_tests {
+    use super::*;
+
+    #[test]
+    fn touchpad_scroll_zooms_pans_and_swipes_correctly() {
+        let now = Instant::now();
+        let mut accum = 0.0;
+        let mut last = None;
+        let mut cooldown = None;
+
+        // Mouse wheel lines -> Zoom
+        let wheel = classify_touchpad_scroll(
+            ScrollDelta::Lines(point(0.0, 1.0)),
+            false,
+            true,
+            &mut accum,
+            &mut last,
+            &mut cooldown,
+            now,
+        );
+        assert!(matches!(wheel, TouchpadScrollAction::Zoom(f) if f > 1.1));
+
+        // Zoomed-in pixel scroll -> 2D Pan
+        let pan = classify_touchpad_scroll(
+            ScrollDelta::Pixels(point(px(-18.0), px(12.0))),
+            false,
+            false,
+            &mut accum,
+            &mut last,
+            &mut cooldown,
+            now,
+        );
+        assert_eq!(pan, TouchpadScrollAction::Pan(-18.0, 12.0));
+
+        // Ctrl + vertical pixel scroll -> smooth Zoom even when zoomed in
+        let ctrl_zoom = classify_touchpad_scroll(
+            ScrollDelta::Pixels(point(px(0.0), px(25.0))),
+            true,
+            false,
+            &mut accum,
+            &mut last,
+            &mut cooldown,
+            now,
+        );
+        assert!(matches!(ctrl_zoom, TouchpadScrollAction::Zoom(f) if f > 1.0));
+
+        // Horizontal two-finger swipe in fit mode -> SwipeNav(1) then cooldown
+        let s1 = classify_touchpad_scroll(
+            ScrollDelta::Pixels(point(px(-70.0), px(2.0))),
+            false,
+            true,
+            &mut accum,
+            &mut last,
+            &mut cooldown,
+            now,
+        );
+        assert_eq!(s1, TouchpadScrollAction::None);
+        let s2 = classify_touchpad_scroll(
+            ScrollDelta::Pixels(point(px(-60.0), px(0.0))),
+            false,
+            true,
+            &mut accum,
+            &mut last,
+            &mut cooldown,
+            now + Duration::from_millis(20),
+        );
+        assert_eq!(s2, TouchpadScrollAction::SwipeNav(1));
+        let s3 = classify_touchpad_scroll(
+            ScrollDelta::Pixels(point(px(-150.0), px(0.0))),
+            false,
+            true,
+            &mut accum,
+            &mut last,
+            &mut cooldown,
+            now + Duration::from_millis(60),
+        );
+        assert_eq!(s3, TouchpadScrollAction::None);
+    }
 }

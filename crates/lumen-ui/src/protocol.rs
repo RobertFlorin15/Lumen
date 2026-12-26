@@ -71,6 +71,10 @@ pub enum UiCommand {
         key: ImageKey,
         transform: TransformState,
     },
+    PrintImage {
+        key: ImageKey,
+        transform: TransformState,
+    },
     CopyFileToClipboard {
         path: PathBuf,
     },
