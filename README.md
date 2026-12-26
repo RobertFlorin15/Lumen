@@ -108,11 +108,11 @@ cargo bench -p lumen-decode
   - Tier-2 `512×512` inverse-transformed tiling for > 16 MP / > 4096 px rasters and SVGs, plus an optional pixel grid overlay at zoom ≥ 400% (`G`).
   - Explicit `Window::drop_image(...)` eviction across Tier-1 frames, Tier-2 tiles, and filmstrip thumbnails with zero-copy `Arc<Vec<u8>>` sharing.
 - **Themes & Live Desktop Accent:** 4 built-in themes (`Carbon Dark`, `Slate Dark`, `Pure Light`, `Paper Light`) with live `color-scheme` and system accent color synchronization via `org.freedesktop.portal.Settings`.
-- **Power-User Workflow:** Direction-aware speculative prefetch (`N-2..N+4`) backed by a bounded 384 MiB LRU cache (ephemeral > 192 MiB guard), virtualized 120 Hz filmstrip (`B`) reading the Freedesktop shared thumbnail cache (`~/.cache/thumbnails/{normal,large}`), animated playback controls (`Space` / `,` / `.`), and non-destructive rotate/flip.
+- **Power-User Workflow:** Direction-aware speculative prefetch (`N-2..N+4`) backed by a bounded 384 MiB LRU cache (ephemeral > 192 MiB guard), virtualized 120 Hz filmstrip (`B`) and full-window **Grid Overview (`Ctrl+G`)** reading the Freedesktop shared thumbnail cache (`~/.cache/thumbnails/{normal,large}`), **Command Palette (`Ctrl+Shift+P`)**, **Quick Jump (`Ctrl+K`)**, **Shortcuts Cheat Sheet (`?` / `F1`)**, configurable **Slideshow (`F5`)**, live 6-way sorting (`Ctrl+Shift+O`), animated playback controls (`Space` / `,` / `.`), configurable transparency backdrop styles, and non-destructive rotate/flip.
 - **Native Ubuntu / GNOME Integration:**
   - **Wayland Touchpad Gestures:** Two-finger pinch-to-zoom, smooth 2D panning when zoomed in, horizontal two-finger swipe prev/next in fit mode, and `Ctrl`+scroll zoom.
-  - **Desktop Portals & Interop:** Native GNOME Print dialog via `org.freedesktop.portal.Print` (`Ctrl+P`), XDG Trash 1.0 + instant Undo (`Ctrl+Z` / toast button), `org.freedesktop.FileManager1.ShowItems`, Mutter-safe adaptive Wayland/X11 clipboard bridge (`image/png`, `text/uri-list` / `x-special/gnome-copied-files`, text), and external drag-and-drop (`ExternalPaths`).
-  - **Zero-`tokio` D-Bus:** Built on `zbus 6` with `file://` URI decoding and `30` registered image MIME types (including `image/heic` and `image/heif`).
+  - **Desktop Portals & Interop:** Native **FileChooser** (`Ctrl+O` Open / `Ctrl+Shift+S` Save As), **Wallpaper Portal** (`Ctrl+Shift+W`), **Print Portal** (`Ctrl+P`, pure-Rust PDF 1.4 generator), **Open With…** (`Shift+Enter`), XDG Trash 1.0 + instant Undo (`Ctrl+Z` / toast button), `org.freedesktop.FileManager1.ShowItems`, Mutter-safe adaptive Wayland/X11 clipboard bridge (`image/png`, `text/uri-list` / `x-special/gnome-copied-files`, text), and multi-file external drag-and-drop (`ExternalPaths`).
+  - **Zero-`tokio` D-Bus:** Built on `zbus 6` with `file://` URI decoding, multi-file CLI (`lumen a.jpg b.jpg --compare`), Flatpak `desktop-used-apps` sync, and `30` registered image MIME types (including `image/heic` and `image/heif`).
 
 ## Inspection, Comparison & Export Tools
 
@@ -152,6 +152,9 @@ lumen-app ──▶ lumen-ui ────────┐
 cargo build --release
 cargo run --release -p lumen-app -- ~/Pictures/sample.jpg
 
+# Open multiple selected files directly into Compare Mode
+cargo run --release -p lumen-app -- --compare ~/Pictures/a.jpg ~/Pictures/b.jpg
+
 # Install binary, .desktop (absolute Exec path), AppStream metainfo, and SVG icons to ~/.local
 ./scripts/install.sh
 
@@ -173,10 +176,30 @@ cargo check -p lumen-app --no-default-features --features wayland,cms-qcms
 cargo check -p lumen-app --no-default-features --features wayland,cms-lcms2
 ```
 
+## Configuration
+
+Optional zero-dependency TOML config at `~/.config/lumen/config.toml`:
+
+```toml
+theme_mode = "auto" # "auto" | "carbon-dark" | "slate-dark" | "pure-light" | "paper-light"
+sort_order = "name-asc" # "name-asc" | "name-desc" | "modified-desc" | "modified-asc" | "size-desc" | "size-asc"
+show_filmstrip = false
+slideshow_interval_secs = 4
+checkerboard_style = "default" # "default" | "subtle" | "high-contrast" | "solid"
+ram_budget_mib = 384
+gpu_budget_mib = 128
+```
+
 ## Keybindings
 
 | Action | Shortcut |
 | :--- | :--- |
+| Open File… / Save As… | `Ctrl+O`, `Ctrl+Shift+S` |
+| Open With… | `Shift+Enter` |
+| Command Palette / Quick Jump / Help | `Ctrl+Shift+P`, `Ctrl+K`, `?` / `F1` |
+| Grid Overview / Filmstrip | `Ctrl+G`, `B` |
+| Cycle Sort Order | `Ctrl+Shift+O` |
+| Slideshow (auto-advance) | `F5` |
 | Previous / Next image (updates B in Compare) | `Left` / `Right` |
 | First / Last image | `Home` / `End` |
 | Cursor-centered zoom (5%–3200%) | `Scroll`, `Pinch`, `Ctrl+Scroll`, `+`, `-` |
@@ -184,7 +207,6 @@ cargo check -p lumen-app --no-default-features --features wayland,cms-lcms2
 | Pan (zoomed) / Prev-Next swipe (fit mode) | `Drag`, 2-finger scroll / swipe |
 | Rotate 90° CW / CCW (non-destructive) | `R`, `Shift+R` |
 | Flip horizontally / vertically | `H`, `V` |
-| Toggle virtualized filmstrip | `B` |
 | Toggle Compare Mode (layout / swap A↔B) | `C` (`Tab` / `S`) |
 | Toggle EXIF + live GPU histogram | `I` |
 | Toggle Pixel Color Picker (copy hex / RGB) | `P` (`Click` / `Shift+Click`) |
@@ -194,6 +216,7 @@ cargo check -p lumen-app --no-default-features --features wayland,cms-lcms2
 | Full RAW demosaic from embedded preview | `Shift+D` |
 | Cycle UI theme | `T` |
 | Toggle fullscreen | `F`, `F11` |
+| Set as Wallpaper | `Ctrl+Shift+W` |
 | Move to XDG Trash / Undo restore | `Delete`, `Ctrl+Z` |
 | Print image (GNOME Print Portal) | `Ctrl+P` |
 | Copy hex (Picker) or transformed PNG | `Ctrl+C` |

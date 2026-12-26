@@ -16,9 +16,11 @@
       <li>Fast pure-Rust SIMD decoding for JPEG, PNG/APNG, WebP, GIF, SVG/SVGZ, JPEG XL, AVIF, and camera RAW, plus lazy HEIC/HEIF support via system libheif</li>
       <li>Two-tier GPU atlas-aware rendering with 512x512 tiling and optional pixel grid overlay</li>
       <li>Native Wayland touchpad gestures (pinch-to-zoom, two-finger 2D pan, horizontal swipe navigation)</li>
-      <li>Virtualized filmstrip backed by the Freedesktop shared thumbnail cache</li>
+      <li>Virtualized filmstrip and full-window Grid Overview backed by the Freedesktop shared thumbnail cache</li>
+      <li>Command Palette, Quick Jump, Shortcuts Cheat Sheet, Slideshow, and live sort orders</li>
+      <li>Native FileChooser (Open / Save As), Wallpaper Portal, Print Portal, and Open With integration</li>
       <li>Side-by-side and split-slider Compare Mode with synced pan and zoom</li>
-      <li>Live GPU-painted RGB/Luminance histogram, EXIF inspector, 11x11 color picker, non-destructive crop export, and native GNOME printing via Print Portal</li>
+      <li>Live GPU-painted RGB/Luminance histogram, EXIF inspector, 11x11 color picker, and non-destructive crop export</li>
       <li>Live GNOME desktop color-scheme and accent-color sync via Freedesktop Portals</li>
     </ul>
   </description>
@@ -35,6 +37,11 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-26">
+      <description>
+        <p>Daily-driver GNOME release: native FileChooser (Open/Save As) and Wallpaper portals, Open With launcher, virtualized Grid Overview, Command Palette, Quick Jump, Shortcuts Cheat Sheet, Slideshow, live sort orders, multi-file CLI with --compare, transparency backdrop styles, and persistent ~/.config/lumen/config.toml.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-26">
       <description>
         <p>Initial release featuring Phases 1 through 4: ultra-fast viewer, Tier-2 tiling, extended codecs, filmstrip, compare mode, EXIF/histogram inspector, color picker, non-destructive crop, live GNOME portal sync, and benchmarking suite.</p>
