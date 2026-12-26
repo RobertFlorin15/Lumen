@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use lumen_core::{
-    DecodedFrame, LumenError, PixelFormat, RotationQuarter, TIER2_TILE_SIZE, TileCoord, TileSource,
-    TransformState,
+    DecodedFrame, ExifOrientation, LumenError, PixelFormat, RotationQuarter, TIER2_TILE_SIZE,
+    TileCoord, TileSource, TransformState,
 };
 
 use crate::bgra::apply_transform_bgra;
@@ -11,20 +11,40 @@ use crate::resize::resize_u8x4;
 /// Maximum total byte size of a scaled animation sequence pushed to the GPU atlas.
 const MAX_ANIM_ATLAS_BYTES: usize = 48 * 1024 * 1024;
 
+/// Computes aspect-preserving dimensions that fit inside `(max_w, max_h)` without upscaling.
+pub(crate) fn fit_within_bounds(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (src_w.max(1), src_h.max(1));
+    }
+    let scale = (max_w as f32 / src_w as f32)
+        .min(max_h as f32 / src_h as f32)
+        .min(1.0);
+    (
+        (src_w as f32 * scale).round().max(1.0) as u32,
+        (src_h as f32 * scale).round().max(1.0) as u32,
+    )
+}
+
 /// In-memory BGRA8 raster source supporting SIMD Tier-1 viewport frames, transform-aware
 /// Tier-2 tile slicing, and exact RGBA pixel sampling for the Color Picker.
 pub struct RasterTileSource {
     pub width: u32,
     pub height: u32,
-    pub bgra: Arc<[u8]>,
+    pub bgra: Arc<Vec<u8>>,
+    pub has_alpha: bool,
 }
 
 impl RasterTileSource {
     pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Self {
+        Self::with_alpha(width, height, bgra, true)
+    }
+
+    pub fn with_alpha(width: u32, height: u32, bgra: Vec<u8>, has_alpha: bool) -> Self {
         Self {
             width,
             height,
-            bgra: Arc::from(bgra),
+            bgra: Arc::new(bgra),
+            has_alpha,
         }
     }
 }
@@ -53,6 +73,7 @@ impl TileSource for RasterTileSource {
             target_h,
             transform,
             high_quality,
+            self.has_alpha,
         )
     }
 
@@ -95,21 +116,163 @@ impl TileSource for RasterTileSource {
     }
 }
 
+/// Lazy JPEG tile source that holds an IDCT-scaled preview and raw compressed bytes,
+/// decoding full resolution strictly on demand (zoom > preview, Tier-2 tile, or pixel sample).
+pub struct LazyJpegTileSource {
+    compressed: Arc<Vec<u8>>,
+    native_width: u32,
+    native_height: u32,
+    orientation: ExifOrientation,
+    apply_icc: bool,
+    preview_width: u32,
+    preview_height: u32,
+    preview_bgra: Arc<Vec<u8>>,
+    full: OnceLock<Result<RasterTileSource, String>>,
+}
+
+impl LazyJpegTileSource {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        compressed: Arc<Vec<u8>>,
+        native_width: u32,
+        native_height: u32,
+        orientation: ExifOrientation,
+        apply_icc: bool,
+        preview_width: u32,
+        preview_height: u32,
+        preview_bgra: Vec<u8>,
+    ) -> Self {
+        Self {
+            compressed,
+            native_width,
+            native_height,
+            orientation,
+            apply_icc,
+            preview_width,
+            preview_height,
+            preview_bgra: Arc::new(preview_bgra),
+            full: OnceLock::new(),
+        }
+    }
+
+    fn ensure_full(&self) -> Result<&RasterTileSource, LumenError> {
+        let res = self.full.get_or_init(|| {
+            crate::decoder::decode_full_jpeg_oriented(
+                &self.compressed,
+                self.orientation,
+                self.apply_icc,
+            )
+            .map(|(nw, nh, bgra)| RasterTileSource::with_alpha(nw, nh, bgra, false))
+            .map_err(|e| e.to_string())
+        });
+        res.as_ref().map_err(|e| LumenError::Decode(e.clone()))
+    }
+}
+
+impl TileSource for LazyJpegTileSource {
+    fn native_size(&self) -> (u32, u32) {
+        (self.native_width, self.native_height)
+    }
+
+    fn tile_size(&self) -> u32 {
+        TIER2_TILE_SIZE
+    }
+
+    fn render_viewport_frame(
+        &self,
+        target_w: u32,
+        target_h: u32,
+        transform: TransformState,
+        high_quality: bool,
+    ) -> Result<DecodedFrame, LumenError> {
+        if let Some(Ok(full)) = self.full.get() {
+            return full.render_viewport_frame(target_w, target_h, transform, high_quality);
+        }
+        let (eff_w, eff_h) = transform.effective_size(self.native_width, self.native_height);
+        let (fit_w, fit_h) = fit_within_bounds(eff_w, eff_h, target_w.max(1), target_h.max(1));
+        let (pre_w, pre_h) = if transform.rotation.swaps_axes() {
+            (fit_h.min(self.native_width), fit_w.min(self.native_height))
+        } else {
+            (fit_w.min(self.native_width), fit_h.min(self.native_height))
+        };
+        if pre_w <= self.preview_width && pre_h <= self.preview_height {
+            return render_bgra_viewport_frame(
+                self.preview_width,
+                self.preview_height,
+                &self.preview_bgra,
+                fit_w,
+                fit_h,
+                transform,
+                high_quality,
+                false,
+            );
+        }
+        self.ensure_full()?
+            .render_viewport_frame(target_w, target_h, transform, high_quality)
+    }
+
+    fn render_tile(&self, coord: TileCoord) -> Result<DecodedFrame, LumenError> {
+        self.ensure_full()?
+            .render_tile_transformed(coord, TransformState::default())
+    }
+
+    fn render_tile_transformed(
+        &self,
+        coord: TileCoord,
+        transform: TransformState,
+    ) -> Result<DecodedFrame, LumenError> {
+        self.ensure_full()?.render_tile_transformed(coord, transform)
+    }
+
+    fn sample_region(&self, x: u32, y: u32, w: u32, h: u32) -> Option<Vec<[u8; 4]>> {
+        self.ensure_full().ok()?.sample_region(x, y, w, h)
+    }
+
+    fn sample_region_transformed(
+        &self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        transform: TransformState,
+    ) -> Option<Vec<[u8; 4]>> {
+        self.ensure_full()
+            .ok()?
+            .sample_region_transformed(x, y, w, h, transform)
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.compressed.len()
+            + self.preview_bgra.len()
+            + self
+                .full
+                .get()
+                .and_then(|r| r.as_ref().ok())
+                .map_or(0, |f| f.estimated_bytes())
+    }
+}
+
 /// Multi-frame BGRA8 raster source for animated GIF, APNG, and animated WebP.
 pub struct AnimatedTileSource {
     pub width: u32,
     pub height: u32,
     pub frames: Vec<DecodedFrame>,
+    pub has_alpha: bool,
     total_bytes: usize,
 }
 
 impl AnimatedTileSource {
     pub fn new(width: u32, height: u32, frames: Vec<DecodedFrame>) -> Self {
+        Self::with_alpha(width, height, frames, true)
+    }
+
+    pub fn with_alpha(width: u32, height: u32, frames: Vec<DecodedFrame>, has_alpha: bool) -> Self {
         let total_bytes = frames.iter().map(DecodedFrame::byte_len).sum();
         Self {
             width,
             height,
             frames,
+            has_alpha,
             total_bytes,
         }
     }
@@ -143,6 +306,7 @@ impl TileSource for AnimatedTileSource {
             target_h,
             transform,
             high_quality,
+            self.has_alpha,
         )
     }
 
@@ -235,6 +399,7 @@ pub fn render_scaled_animation_frames(
             out_h,
             transform,
             high_quality,
+            true,
         )?;
         rendered.delay = frame.delay;
         out.push(rendered);
@@ -242,53 +407,65 @@ pub fn render_scaled_animation_frames(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_bgra_viewport_frame(
     src_w: u32,
     src_h: u32,
-    bgra: &Arc<[u8]>,
+    bgra: &Arc<Vec<u8>>,
     target_w: u32,
     target_h: u32,
     transform: TransformState,
     high_quality: bool,
+    has_alpha: bool,
 ) -> Result<DecodedFrame, LumenError> {
     let tw = target_w.max(1);
     let th = target_h.max(1);
+    let (eff_w, eff_h) = transform.effective_size(src_w, src_h);
+    let (fit_w, fit_h) = fit_within_bounds(eff_w, eff_h, tw, th);
 
     let (pre_w, pre_h) = if transform.rotation.swaps_axes() {
-        (th.min(src_w), tw.min(src_h))
+        (fit_h.min(src_w), fit_w.min(src_h))
     } else {
-        (tw.min(src_w), th.min(src_h))
+        (fit_w.min(src_w), fit_h.min(src_h))
     };
 
-    let resized_or_src_owned;
-    let base_slice: &[u8] = if pre_w == src_w && pre_h == src_h {
-        bgra
-    } else {
-        resized_or_src_owned = resize_u8x4(src_w, src_h, bgra, pre_w, pre_h, high_quality)?;
-        &resized_or_src_owned
-    };
-
-    if transform.is_identity() {
-        let pixels = if pre_w == src_w && pre_h == src_h {
-            Arc::clone(bgra)
-        } else {
-            Arc::from(base_slice)
-        };
+    if pre_w == src_w && pre_h == src_h {
+        if transform.is_identity() {
+            return Ok(DecodedFrame {
+                width: pre_w,
+                height: pre_h,
+                format: PixelFormat::Bgra8,
+                pixels: Arc::clone(bgra),
+                delay: None,
+            });
+        }
+        let (out_w, out_h, transformed) = apply_transform_bgra(pre_w, pre_h, bgra, transform);
         return Ok(DecodedFrame {
-            width: pre_w,
-            height: pre_h,
+            width: out_w,
+            height: out_h,
             format: PixelFormat::Bgra8,
-            pixels,
+            pixels: Arc::new(transformed),
             delay: None,
         });
     }
 
-    let (out_w, out_h, transformed) = apply_transform_bgra(pre_w, pre_h, base_slice, transform);
+    let resized = resize_u8x4(src_w, src_h, bgra, pre_w, pre_h, high_quality, has_alpha)?;
+    if transform.is_identity() {
+        return Ok(DecodedFrame {
+            width: pre_w,
+            height: pre_h,
+            format: PixelFormat::Bgra8,
+            pixels: Arc::new(resized),
+            delay: None,
+        });
+    }
+
+    let (out_w, out_h, transformed) = apply_transform_bgra(pre_w, pre_h, &resized, transform);
     Ok(DecodedFrame {
         width: out_w,
         height: out_h,
         format: PixelFormat::Bgra8,
-        pixels: Arc::from(transformed),
+        pixels: Arc::new(transformed),
         delay: None,
     })
 }
@@ -330,7 +507,7 @@ pub(crate) fn slice_bgra_tile_transformed(
             width: tw,
             height: th,
             format: PixelFormat::Bgra8,
-            pixels: Arc::from(buf),
+            pixels: Arc::new(buf),
             delay: None,
         });
     }
@@ -367,7 +544,7 @@ pub(crate) fn slice_bgra_tile_transformed(
         width: tw,
         height: th,
         format: PixelFormat::Bgra8,
-        pixels: Arc::from(buf),
+        pixels: Arc::new(buf),
         delay: None,
     })
 }

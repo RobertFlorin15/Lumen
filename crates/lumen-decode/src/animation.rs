@@ -136,7 +136,7 @@ pub fn decode_gif_bgra(
             width: w,
             height: h,
             format: PixelFormat::Bgra8,
-            pixels: Arc::from(bgra),
+            pixels: Arc::new(bgra),
             delay: Some(delay),
         });
 
@@ -289,7 +289,7 @@ pub fn decode_apng_bgra(
             width: w,
             height: h,
             format: PixelFormat::Bgra8,
-            pixels: Arc::from(bgra),
+            pixels: Arc::new(bgra),
             delay: Some(delay),
         });
 
@@ -368,7 +368,7 @@ pub fn decode_webp_animated_bgra(
             width: w,
             height: h,
             format: PixelFormat::Bgra8,
-            pixels: Arc::from(bgra),
+            pixels: Arc::new(bgra),
             delay: Some(Duration::from_millis((duration_ms as u64).max(16))),
         });
         if total_bytes >= MAX_ANIMATION_BYTES {

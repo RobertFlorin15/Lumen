@@ -112,7 +112,7 @@ pub fn decode_jxl_bgra(
             width: fw,
             height: fh,
             format: PixelFormat::Bgra8,
-            pixels: Arc::from(bgra),
+            pixels: Arc::new(bgra),
             delay,
         });
     }

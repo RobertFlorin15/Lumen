@@ -22,12 +22,29 @@ pub struct SvgTileSource {
     source_bytes_len: usize,
 }
 
+fn svg_needs_system_fonts(bytes: &[u8]) -> bool {
+    if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+        return true;
+    }
+    contains_ascii_ignore_case(bytes, b"<text") || contains_ascii_ignore_case(bytes, b"<tspan")
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 impl SvgTileSource {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, LumenError> {
         let opt = Options::default();
-        let resolvers = Resolvers {
-            font: system_font_resolver(),
-            ..Resolvers::default()
+        let resolvers = if svg_needs_system_fonts(bytes) {
+            Resolvers {
+                font: system_font_resolver(),
+                ..Resolvers::default()
+            }
+        } else {
+            Resolvers::default()
         };
         let tree = Tree::from_data(bytes, &opt, &resolvers)
             .map_err(|e| LumenError::Decode(format!("SVG parse failed: {e}")))?;
@@ -98,7 +115,7 @@ impl SvgTileSource {
             width: pw,
             height: ph,
             format: PixelFormat::Bgra8,
-            pixels: Arc::from(bgra),
+            pixels: Arc::new(bgra),
             delay: None,
         })
     }
@@ -308,5 +325,28 @@ mod tests {
         assert_eq!((tile.width, tile.height), (200, 100));
         let right_idx = (50 * 200 + 180) * 4;
         assert_eq!(&tile.pixels[right_idx..right_idx + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn svg_skips_system_font_scan_without_text_and_supports_text_svg() {
+        let no_text = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+            <rect width="16" height="16" fill="#00ff00"/>
+        </svg>"##;
+        assert!(!svg_needs_system_fonts(no_text));
+        let src = SvgTileSource::from_bytes(no_text).unwrap();
+        let vp = src
+            .render_viewport_frame(16, 16, TransformState::default(), true)
+            .unwrap();
+        assert_eq!(&vp.pixels[0..4], &[0, 255, 0, 255]);
+
+        let with_text = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">
+            <text x="4" y="20" font-size="14" fill="#ffffff">Hi</text>
+        </svg>"##;
+        assert!(svg_needs_system_fonts(with_text));
+        let text_src = SvgTileSource::from_bytes(with_text).unwrap();
+        let text_vp = text_src
+            .render_viewport_frame(64, 32, TransformState::default(), true)
+            .unwrap();
+        assert_eq!((text_vp.width, text_vp.height), (64, 32));
     }
 }

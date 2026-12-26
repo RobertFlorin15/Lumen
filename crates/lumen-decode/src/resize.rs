@@ -8,7 +8,12 @@ thread_local! {
     static RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
 }
 
+const MAX_RETAINED_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
 /// Resizes a tightly packed 4-byte-per-pixel (BGRA8 or RGBA8) buffer using SIMD.
+///
+/// When `has_alpha` is `false`, skips alpha premultiply/divide passes and avoids allocating
+/// a full-image `alpha_buffer` inside the thread-local `Resizer`.
 pub fn resize_u8x4(
     src_w: u32,
     src_h: u32,
@@ -16,6 +21,7 @@ pub fn resize_u8x4(
     dst_w: u32,
     dst_h: u32,
     high_quality: bool,
+    has_alpha: bool,
 ) -> Result<Vec<u8>, LumenError> {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return Err(LumenError::Decode("cannot resize zero-sized image".into()));
@@ -33,12 +39,19 @@ pub fn resize_u8x4(
     } else {
         FilterType::CatmullRom
     };
-    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(filter))
+        .use_alpha(has_alpha);
 
     RESIZER.with(|cell| {
-        cell.borrow_mut()
+        let mut resizer = cell.borrow_mut();
+        let res = resizer
             .resize(&src_img, &mut dst_img, &options)
-            .map_err(|e| LumenError::Decode(format!("SIMD resize failed: {e}")))
+            .map_err(|e| LumenError::Decode(format!("SIMD resize failed: {e}")));
+        if resizer.size_of_internal_buffers() > MAX_RETAINED_SCRATCH_BYTES {
+            resizer.reset_internal_buffers();
+        }
+        res
     })?;
 
     Ok(dst_img.into_vec())

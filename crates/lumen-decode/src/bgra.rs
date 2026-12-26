@@ -11,18 +11,18 @@ pub fn swap_rb_in_place(buf: &mut [u8]) {
 /// Converts packed RGB8 to BGRA8 (opaque alpha = 255).
 pub fn rgb_to_bgra(rgb: &[u8]) -> Vec<u8> {
     let chunks = rgb.as_chunks::<3>().0;
-    let mut out = Vec::with_capacity(chunks.len() * 4);
-    for px in chunks {
-        out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    let mut out = vec![0u8; chunks.len() * 4];
+    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunks) {
+        *dst = [src[2], src[1], src[0], 255];
     }
     out
 }
 
 /// Converts Luma8 (grayscale) to BGRA8 (opaque alpha = 255).
 pub fn luma_to_bgra(luma: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(luma.len() * 4);
-    for &g in luma {
-        out.extend_from_slice(&[g, g, g, 255]);
+    let mut out = vec![0u8; luma.len() * 4];
+    for (dst, &g) in out.as_chunks_mut::<4>().0.iter_mut().zip(luma) {
+        *dst = [g, g, g, 255];
     }
     out
 }
@@ -30,11 +30,11 @@ pub fn luma_to_bgra(luma: &[u8]) -> Vec<u8> {
 /// Converts LumaA8 (grayscale + alpha) to BGRA8.
 pub fn lumaa_to_bgra(lumaa: &[u8]) -> Vec<u8> {
     let chunks = lumaa.as_chunks::<2>().0;
-    let mut out = Vec::with_capacity(chunks.len() * 4);
-    for px in chunks {
-        let g = px[0];
-        let a = px[1];
-        out.extend_from_slice(&[g, g, g, a]);
+    let mut out = vec![0u8; chunks.len() * 4];
+    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunks) {
+        let g = src[0];
+        let a = src[1];
+        *dst = [g, g, g, a];
     }
     out
 }

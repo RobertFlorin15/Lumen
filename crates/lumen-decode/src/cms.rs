@@ -153,13 +153,23 @@ pub fn convert_icc_to_srgb_bgra(icc_profile: &[u8], bgra: &mut [u8]) -> Result<(
             )
             .map_err(|e| LumenError::Decode(format!("ICC transform build failed: {e}")))?;
 
-        swap_rb_in_place(bgra);
-        let src_copy = bgra.to_vec();
-        let res = transform
-            .transform(&src_copy, bgra)
-            .map_err(|e| LumenError::Decode(format!("ICC transform failed: {e}")));
-        swap_rb_in_place(bgra);
-        return res;
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let mut tmp = vec![0u8; CHUNK_BYTES.min(bgra.len())];
+        for chunk in bgra.chunks_mut(CHUNK_BYTES) {
+            for (dst, src) in tmp[..chunk.len()]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(chunk.as_chunks::<4>().0)
+            {
+                *dst = [src[2], src[1], src[0], src[3]];
+            }
+            transform
+                .transform(&tmp[..chunk.len()], chunk)
+                .map_err(|e| LumenError::Decode(format!("ICC transform failed: {e}")))?;
+            swap_rb_in_place(chunk);
+        }
+        return Ok(());
     }
 
     #[cfg(all(not(feature = "cms-moxcms"), feature = "cms-qcms"))]
@@ -274,5 +284,24 @@ mod tests {
         convert_icc_to_srgb_bgra(&bytes, &mut bgra).unwrap();
         assert_ne!(bgra, orig);
         assert_eq!(bgra[3], 255);
+    }
+
+    #[cfg(feature = "cms-moxcms")]
+    #[test]
+    fn display_p3_profile_converts_multi_chunk_to_srgb() {
+        let p3 = moxcms::ColorProfile::new_display_p3();
+        let bytes = p3.encode().expect("encode Display P3 profile");
+        // 96 KiB spans two 64 KiB chunks.
+        let orig = [20u8, 40, 220, 255];
+        let mut bgra = orig.repeat(24 * 1024);
+        assert_eq!(bgra.len(), 96 * 1024);
+        convert_icc_to_srgb_bgra(&bytes, &mut bgra).unwrap();
+        let first = &bgra[0..4];
+        let second_chunk_px = &bgra[64 * 1024..64 * 1024 + 4];
+        let last = &bgra[bgra.len() - 4..];
+        assert_ne!(first, &orig);
+        assert_eq!(first, second_chunk_px);
+        assert_eq!(first, last);
+        assert_eq!(first[3], 255);
     }
 }
