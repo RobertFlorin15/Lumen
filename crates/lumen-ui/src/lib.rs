@@ -1,3 +1,4 @@
+pub mod annotate;
 pub mod atlas;
 pub mod crop;
 pub mod filmstrip;

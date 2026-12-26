@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use lumen_core::{
-    ColorSpaceInfo, CropRect, DecodedFrame, ExifMetadata, ExportFormat, ExternalAppEntry,
-    FolderEntry, HistogramData, ImageFormat, ImageKey, LumenConfig, PixelSamplePatch,
-    PortalAppearance, SortOrder, ThumbnailSize, TileCoord, TransformState, TrashReceipt,
+    AnnotationItem, ColorSpaceInfo, CropRect, DecodedFrame, ExifMetadata, ExportFormat,
+    ExternalAppEntry, FolderEntry, HistogramData, ImageFormat, ImageKey, LumenConfig,
+    PhotoTriage, PixelSamplePatch, PortalAppearance, SaveOutcome, SortOrder, ThumbnailSize,
+    TileCoord, TransformState, TrashReceipt,
 };
 
 use crate::theme::ThemeKind;
@@ -22,7 +23,31 @@ pub enum UiCommand {
         quality: u8,
         crop: Option<CropRect>,
         transform: TransformState,
+        annotations: Vec<AnnotationItem>,
+        strip_metadata: bool,
     },
+    SavePermanent {
+        key: ImageKey,
+        format: ImageFormat,
+        quality: u8,
+        crop: Option<CropRect>,
+        transform: TransformState,
+        annotations: Vec<AnnotationItem>,
+        strip_metadata: bool,
+    },
+    ExportAnimationFrame {
+        key: ImageKey,
+        frame_index: usize,
+        transform: TransformState,
+    },
+    OpenExternalUrl(String),
+    SetPhotoTriage {
+        path: PathBuf,
+        triage: PhotoTriage,
+    },
+    LoadFolderTriage(Vec<PathBuf>),
+    TrashBatch(Vec<PathBuf>),
+    CopyFilesToClipboard(Vec<PathBuf>),
     SetAsWallpaper {
         path: PathBuf,
     },
@@ -91,10 +116,13 @@ pub enum UiCommand {
         quality: u8,
         crop: Option<CropRect>,
         transform: TransformState,
+        annotations: Vec<AnnotationItem>,
+        strip_metadata: bool,
     },
     CopyImageToClipboard {
         key: ImageKey,
         transform: TransformState,
+        annotations: Vec<AnnotationItem>,
     },
     PrintImage {
         key: ImageKey,
@@ -187,6 +215,11 @@ pub enum BackendEvent {
     },
     ExportCompleted {
         output_path: PathBuf,
+    },
+    SaveCompleted(SaveOutcome),
+    FolderTriageLoaded(Vec<(PathBuf, PhotoTriage)>),
+    BatchTrashed {
+        count: usize,
     },
     DecodeFailed {
         key: ImageKey,

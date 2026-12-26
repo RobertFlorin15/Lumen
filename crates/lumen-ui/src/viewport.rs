@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui::{Bounds, Corners, Pixels, RenderImage, Window, fill, point, px, rgba, size};
-use lumen_core::{PIXEL_GRID_MIN_ZOOM, PixelSamplePatch};
+use lumen_core::{AnnotationItem, AnnotationTool, PIXEL_GRID_MIN_ZOOM, PixelSamplePatch};
 
 use crate::theme::LumenTheme;
 
@@ -465,4 +465,136 @@ pub fn paint_loupe_grid(
         size(px(cell_w), px(cell_h)),
     );
     window.paint_quad(gpui::outline(target, theme.accent, gpui::BorderStyle::Solid));
+}
+
+/// Paints live GPU-quad previews of non-destructive Screenshot Markup annotations.
+/// `Text` badges are rendered as crisp GPUI `div` overlays on top of the canvas.
+pub fn paint_annotations(
+    window: &mut Window,
+    viewport_bounds: Bounds<Pixels>,
+    image_rect_local: (f32, f32, f32, f32),
+    effective_size: (u32, u32),
+    items: &[AnnotationItem],
+    draft: Option<&AnnotationItem>,
+) {
+    let (ew, eh) = (effective_size.0.max(1) as f32, effective_size.1.max(1) as f32);
+    let sx = image_rect_local.2 / ew;
+    let sy = image_rect_local.3 / eh;
+    let ox = viewport_bounds.origin.x.as_f32() + image_rect_local.0;
+    let oy = viewport_bounds.origin.y.as_f32() + image_rect_local.1;
+
+    let to_screen = |ix: f32, iy: f32| (ox + ix * sx, oy + iy * sy);
+
+    let paint_one = |window: &mut Window, item: &AnnotationItem| {
+        let (x0, y0) = to_screen(item.x0, item.y0);
+        let (x1, y1) = to_screen(item.x1, item.y1);
+        let col = rgba(item.color.hex_u32());
+        let stroke = (item.stroke_px * sx.max(0.5)).clamp(1.5, 16.0);
+
+        match item.tool {
+            AnnotationTool::Blur => {
+                let lx = x0.min(x1);
+                let ty = y0.min(y1);
+                let w = (x1 - x0).abs().max(2.0);
+                let h = (y1 - y0).abs().max(2.0);
+                let b = Bounds::new(point(px(lx), px(ty)), size(px(w), px(h)));
+                let cell = 10.0_f32;
+                let cols = (w / cell).ceil().min(48.0) as usize;
+                let rows = (h / cell).ceil().min(48.0) as usize;
+                let cw = w / cols.max(1) as f32;
+                let ch = h / rows.max(1) as f32;
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let tone = if (r + c) & 1 == 0 {
+                            rgba(0x1E293BD8)
+                        } else {
+                            rgba(0x334155D8)
+                        };
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(lx + c as f32 * cw), px(ty + r as f32 * ch)),
+                                size(px(cw + 0.5), px(ch + 0.5)),
+                            ),
+                            tone,
+                        ));
+                    }
+                }
+                window.paint_quad(gpui::outline(b, rgba(0x94A3B8CC), gpui::BorderStyle::Dashed));
+            }
+            AnnotationTool::Highlight => {
+                let lx = x0.min(x1);
+                let ty = y0.min(y1);
+                let w = (x1 - x0).abs().max(2.0);
+                let h = (y1 - y0).abs().max(2.0);
+                let hi = rgba((item.color.hex_u32() & 0xFFFFFF00) | 0x5C);
+                window.paint_quad(fill(
+                    Bounds::new(point(px(lx), px(ty)), size(px(w), px(h))),
+                    hi,
+                ));
+            }
+            AnnotationTool::Rect => {
+                let lx = x0.min(x1);
+                let ty = y0.min(y1);
+                let w = (x1 - x0).abs().max(2.0);
+                let h = (y1 - y0).abs().max(2.0);
+                let t = stroke.min(w * 0.5).min(h * 0.5);
+                window.paint_quad(fill(Bounds::new(point(px(lx), px(ty)), size(px(w), px(t))), col));
+                window.paint_quad(fill(
+                    Bounds::new(point(px(lx), px(ty + h - t)), size(px(w), px(t))),
+                    col,
+                ));
+                window.paint_quad(fill(Bounds::new(point(px(lx), px(ty)), size(px(t), px(h))), col));
+                window.paint_quad(fill(
+                    Bounds::new(point(px(lx + w - t), px(ty)), size(px(t), px(h))),
+                    col,
+                ));
+            }
+            AnnotationTool::Line | AnnotationTool::Arrow => {
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let len = (dx * dx + dy * dy).sqrt();
+                let steps = ((len / (stroke * 0.45).max(1.5)).ceil() as usize).clamp(1, 220);
+                let dot = stroke.max(2.0);
+                for i in 0..=steps {
+                    let frac = i as f32 / steps as f32;
+                    let cx = x0 + dx * frac - dot * 0.5;
+                    let cy = y0 + dy * frac - dot * 0.5;
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(cx), px(cy)), size(px(dot), px(dot))),
+                        col,
+                    ));
+                }
+                if item.tool == AnnotationTool::Arrow && len >= 6.0 {
+                    let ux = dx / len;
+                    let uy = dy / len;
+                    let px_n = -uy;
+                    let py_n = ux;
+                    let hlen = (stroke * 4.0).clamp(12.0, 32.0).min(len * 0.65);
+                    let hw = hlen * 0.48;
+                    for tip_side in [1.0_f32, -1.0] {
+                        let ex = x1 - ux * hlen + px_n * hw * tip_side;
+                        let ey = y1 - uy * hlen + py_n * hw * tip_side;
+                        let wsteps = 12usize;
+                        for i in 0..=wsteps {
+                            let f = i as f32 / wsteps as f32;
+                            let cx = x1 + (ex - x1) * f - dot * 0.5;
+                            let cy = y1 + (ey - y1) * f - dot * 0.5;
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(cx), px(cy)), size(px(dot), px(dot))),
+                                col,
+                            ));
+                        }
+                    }
+                }
+            }
+            AnnotationTool::Text => {}
+        }
+    };
+
+    for item in items {
+        paint_one(window, item);
+    }
+    if let Some(d) = draft {
+        paint_one(window, d);
+    }
 }

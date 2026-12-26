@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use flume::Sender;
@@ -11,12 +12,14 @@ use gpui::{
     prelude::FluentBuilder, px, size, transparent_black,
 };
 use lumen_core::{
-    ColorSpaceInfo, CompareLayout, CropAspect, ExifMetadata, ExportFormat, FolderEntry,
-    HistogramData, ImageFormat, ImageKey, LumenConfig, PIXEL_GRID_MIN_ZOOM, PixelSamplePatch,
+    AnnotationColor, AnnotationItem, AnnotationTool, ColorSpaceInfo, CompareLayout, CropAspect,
+    CullFlag, ExifMetadata, ExportFormat, FolderEntry, GridFilter, HistogramData, ImageFormat,
+    ImageKey, LumenConfig, PIXEL_GRID_MIN_ZOOM, PhotoTriage, PixelSamplePatch, SaveOutcome,
     SortOrder, TIER2_TILE_SIZE, ThumbnailSize, TileCoord, TransformState, TrashReceipt,
     ViewportCamera,
 };
 
+use crate::annotate::AnnotateState;
 use crate::atlas::{
     AtlasEntry, AtlasSlotKey, GpuAtlasRegistry, ThumbAtlasEntry, TileAtlasEntry, TileSlotKey,
     into_frames_render_image, into_render_image,
@@ -31,7 +34,7 @@ use crate::palette::{
 use crate::protocol::{BackendEvent, UiCommand};
 use crate::theme::{LumenTheme, ThemeKind};
 use crate::viewport::{
-    CompareDraw, PaintTile, paint_active_image, paint_compare_side_by_side,
+    CompareDraw, PaintTile, paint_active_image, paint_annotations, paint_compare_side_by_side,
     paint_compare_split_slider, paint_crop_overlay, paint_loupe_grid,
 };
 
@@ -141,6 +144,12 @@ pub struct LumenViewer {
     slideshow_active: bool,
     slideshow_gen: u64,
     auto_compare_pending: bool,
+    annotate: AnnotateState,
+    strip_metadata: bool,
+    triage: HashMap<PathBuf, PhotoTriage>,
+    grid_filter: GridFilter,
+    inspector_show_all_tags: bool,
+    anim_speed: f32,
 }
 
 impl LumenViewer {
@@ -215,6 +224,12 @@ impl LumenViewer {
             slideshow_active: false,
             slideshow_gen: 0,
             auto_compare_pending: initial_compare,
+            annotate: AnnotateState::new(),
+            strip_metadata: true,
+            triage: HashMap::new(),
+            grid_filter: GridFilter::All,
+            inspector_show_all_tags: false,
+            anim_speed: 1.0,
         }
     }
 
@@ -243,6 +258,10 @@ impl LumenViewer {
             } => {
                 self.entries = entries;
                 self.active_index = active_index;
+                if !self.entries.is_empty() {
+                    let paths: Vec<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
+                    let _ = self.cmd_tx.send(UiCommand::LoadFolderTriage(paths));
+                }
                 if let Some(idx) = active_index
                     && let Some(entry) = self.entries.get(idx)
                 {
@@ -626,6 +645,48 @@ impl LumenViewer {
                 self.request_grid_thumbnails();
                 cx.notify();
             }
+            BackendEvent::SaveCompleted(outcome) => match outcome {
+                SaveOutcome::LosslessExifPatched(p) => {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string());
+                    self.camera.transform = TransformState::default();
+                    self.show_toast(
+                        format!("Saved lossless rotation to \"{name}\""),
+                        None,
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+                SaveOutcome::SavedCopy(p) => {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string());
+                    self.show_toast(format!("Saved \"{name}\""), None, false, window, cx);
+                }
+            },
+            BackendEvent::FolderTriageLoaded(list) => {
+                for (p, st) in list {
+                    if st.is_empty() {
+                        self.triage.remove(&p);
+                    } else {
+                        self.triage.insert(p, st);
+                    }
+                }
+                cx.notify();
+            }
+            BackendEvent::BatchTrashed { count } => {
+                self.show_toast(
+                    format!("Moved {count} rejected photo(s) to Trash"),
+                    None,
+                    false,
+                    window,
+                    cx,
+                );
+            }
             BackendEvent::ToastInfo(msg) => {
                 self.show_toast(msg, None, false, window, cx);
             }
@@ -645,15 +706,25 @@ impl LumenViewer {
     fn start_animation_loop(&mut self, delays: Vec<Duration>, cx: &mut Context<Self>) {
         self.anim_gen += 1;
         let expected_gen = self.anim_gen;
+        let speed = self.anim_speed.clamp(0.25, 4.0);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let mut idx = 0usize;
             loop {
-                let wait = delays
+                let raw = delays
                     .get(idx)
                     .copied()
-                    .unwrap_or(Duration::from_millis(100))
-                    .max(Duration::from_millis(16));
+                    .unwrap_or(Duration::from_millis(100));
+                if raw.is_zero() {
+                    // Multi-page document (e.g. TIFF): stay paused on current page.
+                    let _ = this.update(cx, |this, cx| {
+                        this.anim_playing = false;
+                        cx.notify();
+                    });
+                    break;
+                }
+                let scaled = (raw.as_secs_f32() / speed).max(0.016);
+                let wait = Duration::from_secs_f32(scaled);
                 executor.timer(wait).await;
                 let keep_going = this.update(cx, |this, cx| {
                     if this.anim_gen != expected_gen || !this.anim_playing {
@@ -766,6 +837,8 @@ impl LumenViewer {
         self.in_flight_tiles.clear();
         self.atlas.clear_tiles();
         self.crop.cancel();
+        self.annotate.clear();
+        self.annotate.active = false;
         self.picker_last_pixel = None;
         self.picker_patch = None;
         self.inspector_requested_key = None;
@@ -1038,7 +1111,142 @@ impl LumenViewer {
             quality: self.crop.quality,
             crop: Some(self.crop.rect),
             transform: self.camera.transform,
+            annotations: self.annotate.items.clone(),
+            strip_metadata: self.strip_metadata,
         });
+    }
+
+    fn toggle_annotate(&mut self, cx: &mut Context<Self>) {
+        self.annotate.active = !self.annotate.active;
+        if self.annotate.active {
+            self.stop_slideshow();
+            self.crop.cancel();
+            self.picker_active = false;
+            self.picker_patch = None;
+            if self.compare.is_some() {
+                self.compare = None;
+                self.atlas.pin_compare(None);
+            }
+        } else {
+            self.annotate.draft = None;
+            self.annotate.editing_text = None;
+        }
+        cx.notify();
+    }
+
+    fn trigger_save_permanent(&mut self) {
+        let (Some(key), Some(d)) = (self.active_key.clone(), self.active_display.as_ref()) else {
+            return;
+        };
+        let _ = self.cmd_tx.send(UiCommand::SavePermanent {
+            key,
+            format: d.format,
+            quality: self.crop.quality,
+            crop: self.crop.active.then_some(self.crop.rect),
+            transform: self.camera.transform,
+            annotations: self.annotate.items.clone(),
+            strip_metadata: self.strip_metadata,
+        });
+    }
+
+    fn trigger_export_frame(&self) {
+        let Some(key) = self.active_key.clone() else {
+            return;
+        };
+        let _ = self.cmd_tx.send(UiCommand::ExportAnimationFrame {
+            key,
+            frame_index: self.anim_frame_index,
+            transform: self.camera.transform,
+        });
+    }
+
+    fn current_triage(&self) -> PhotoTriage {
+        self.active_key
+            .as_ref()
+            .and_then(|k| self.triage.get(&k.path).copied())
+            .unwrap_or_default()
+    }
+
+    fn set_triage_flag(&mut self, flag: CullFlag, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.active_key.as_ref() else {
+            return;
+        };
+        let path = key.path.clone();
+        let mut st = self.triage.get(&path).copied().unwrap_or_default();
+        st.flag = if st.flag == flag {
+            CullFlag::Unflagged
+        } else {
+            flag
+        };
+        if st.is_empty() {
+            self.triage.remove(&path);
+        } else {
+            self.triage.insert(path.clone(), st);
+        }
+        let _ = self.cmd_tx.send(UiCommand::SetPhotoTriage { path, triage: st });
+        let msg = match st.flag {
+            CullFlag::Picked => "Flagged as Picked",
+            CullFlag::Rejected => "Flagged as Rejected",
+            CullFlag::Unflagged => "Flag cleared",
+        };
+        self.show_toast(msg.into(), None, false, window, cx);
+    }
+
+    fn set_triage_rating(&mut self, rating: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.active_key.as_ref() else {
+            return;
+        };
+        let path = key.path.clone();
+        let mut st = self.triage.get(&path).copied().unwrap_or_default();
+        st.rating = rating.min(5);
+        if st.is_empty() {
+            self.triage.remove(&path);
+        } else {
+            self.triage.insert(path.clone(), st);
+        }
+        let _ = self.cmd_tx.send(UiCommand::SetPhotoTriage { path, triage: st });
+        let msg = if st.rating == 0 {
+            "Rating cleared".to_string()
+        } else {
+            format!("Rated {}", st.stars_label())
+        };
+        self.show_toast(msg, None, false, window, cx);
+    }
+
+    fn trash_rejected_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rejected: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                self.triage
+                    .get(&e.path)
+                    .is_some_and(|t| t.flag == CullFlag::Rejected)
+            })
+            .map(|e| e.path.clone())
+            .collect();
+        if rejected.is_empty() {
+            self.show_toast("No rejected photos to trash".into(), None, false, window, cx);
+            return;
+        }
+        let _ = self.cmd_tx.send(UiCommand::TrashBatch(rejected));
+    }
+
+    fn copy_picked_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                self.triage
+                    .get(&e.path)
+                    .is_some_and(|t| t.flag == CullFlag::Picked)
+            })
+            .map(|e| e.path.clone())
+            .collect();
+        if picked.is_empty() {
+            self.show_toast("No picked photos to copy".into(), None, false, window, cx);
+            return;
+        }
+        let _ = self.cmd_tx.send(UiCommand::CopyFilesToClipboard(picked));
     }
 
     fn copy_text_native(
@@ -1339,6 +1547,8 @@ impl LumenViewer {
             quality: self.crop.quality,
             crop: self.crop.active.then_some(self.crop.rect),
             transform: self.camera.transform,
+            annotations: self.annotate.items.clone(),
+            strip_metadata: self.strip_metadata,
         });
     }
 
@@ -1424,6 +1634,14 @@ impl LumenViewer {
             PaletteCommand::ToggleInspector => self.toggle_inspector(cx),
             PaletteCommand::TogglePicker => self.toggle_picker(cx),
             PaletteCommand::ToggleCrop => self.toggle_crop_mode(cx),
+            PaletteCommand::ToggleAnnotate => self.toggle_annotate(cx),
+            PaletteCommand::SavePermanent => self.trigger_save_permanent(),
+            PaletteCommand::ExportFrame => self.trigger_export_frame(),
+            PaletteCommand::FlagPick => self.set_triage_flag(CullFlag::Picked, window, cx),
+            PaletteCommand::FlagReject => self.set_triage_flag(CullFlag::Rejected, window, cx),
+            PaletteCommand::FlagClear => self.set_triage_flag(CullFlag::Unflagged, window, cx),
+            PaletteCommand::TrashRejected => self.trash_rejected_batch(window, cx),
+            PaletteCommand::CopyPicked => self.copy_picked_batch(window, cx),
             PaletteCommand::ToggleSlideshow => self.toggle_slideshow(window, cx),
             PaletteCommand::Print => self.trigger_print(),
             PaletteCommand::CycleSortOrder => self.cycle_sort_order(cx),
@@ -1459,6 +1677,7 @@ impl LumenViewer {
                     let _ = self.cmd_tx.send(UiCommand::CopyImageToClipboard {
                         key,
                         transform: self.camera.transform,
+                        annotations: self.annotate.items.clone(),
                     });
                 }
             }
@@ -1641,6 +1860,50 @@ impl LumenViewer {
             return;
         }
 
+        // 1b. Inline Markup text entry consumes keyboard input cleanly.
+        if self.annotate.active
+            && let Some(idx) = self.annotate.editing_text
+        {
+            match key {
+                "escape" | "enter" => {
+                    if self
+                        .annotate
+                        .items
+                        .get(idx)
+                        .is_some_and(|it| it.text.trim().is_empty())
+                        && idx < self.annotate.items.len()
+                    {
+                        self.annotate.items.remove(idx);
+                    }
+                    self.annotate.editing_text = None;
+                    cx.notify();
+                }
+                "backspace" => {
+                    if let Some(it) = self.annotate.items.get_mut(idx) {
+                        it.text.pop();
+                        cx.notify();
+                    }
+                }
+                _ if !ctrl && !alt => {
+                    if let Some(ch) = event.keystroke.key_char.as_deref()
+                        && !ch.is_empty()
+                        && ch.chars().all(|c| !c.is_control())
+                        && let Some(it) = self.annotate.items.get_mut(idx)
+                    {
+                        it.text.push_str(ch);
+                        cx.notify();
+                    } else if key.len() == 1
+                        && let Some(it) = self.annotate.items.get_mut(idx)
+                    {
+                        it.text.push_str(key);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // 2. Global overlay/file shortcuts (always work, including in Grid Overview).
         match (ctrl, shift, key) {
             (true, true, "w") => {
@@ -1792,9 +2055,20 @@ impl LumenViewer {
         }
 
         match (ctrl, shift, key) {
-            (true, _, "z") => {
-                self.trigger_undo_trash();
+            (true, true, "z") if self.annotate.active => {
+                self.annotate.redo();
                 cx.notify();
+            }
+            (true, false, "z") => {
+                if self.annotate.active && self.annotate.has_items() {
+                    self.annotate.undo();
+                } else {
+                    self.trigger_undo_trash();
+                }
+                cx.notify();
+            }
+            (true, false, "s") => {
+                self.trigger_save_permanent();
             }
             (true, false, "c") => {
                 if self.picker_active
@@ -1806,6 +2080,7 @@ impl LumenViewer {
                     let _ = self.cmd_tx.send(UiCommand::CopyImageToClipboard {
                         key,
                         transform: self.camera.transform,
+                        annotations: self.annotate.items.clone(),
                     });
                 }
             }
@@ -1836,7 +2111,12 @@ impl LumenViewer {
                 self.trigger_export_crop();
             }
             (_, _, "escape") => {
-                if self.slideshow_active {
+                if self.annotate.active {
+                    self.annotate.active = false;
+                    self.annotate.draft = None;
+                    self.annotate.editing_text = None;
+                    cx.notify();
+                } else if self.slideshow_active {
                     self.stop_slideshow();
                     cx.notify();
                 } else if self.crop.active {
@@ -1857,6 +2137,16 @@ impl LumenViewer {
                 }
             }
             (_, _, "c") => self.toggle_compare_mode(cx),
+            (false, false, "a") => self.toggle_annotate(cx),
+            (false, false, "m") => self.set_triage_flag(CullFlag::Picked, window, cx),
+            (false, false, "x") => self.set_triage_flag(CullFlag::Rejected, window, cx),
+            (false, false, "u") => self.set_triage_flag(CullFlag::Unflagged, window, cx),
+            (false, false, "0") if alt => self.set_triage_rating(0, window, cx),
+            (false, false, "1") if alt => self.set_triage_rating(1, window, cx),
+            (false, false, "2") if alt => self.set_triage_rating(2, window, cx),
+            (false, false, "3") if alt => self.set_triage_rating(3, window, cx),
+            (false, false, "4") if alt => self.set_triage_rating(4, window, cx),
+            (false, false, "5") if alt => self.set_triage_rating(5, window, cx),
             (_, _, "tab") if self.compare.is_some() => {
                 if let Some(cmp) = self.compare.as_mut() {
                     cmp.layout = match cmp.layout {
@@ -2130,16 +2420,33 @@ impl LumenViewer {
                         ))
                     })
                     .when_some(anim_info, |el, (cur, total, playing)| {
-                        let label = if playing {
+                        let is_multipage = self.active_display.as_ref().is_some_and(|d| {
+                            d.atlas_entry
+                                .anim_delays
+                                .iter()
+                                .all(|del| del.is_zero())
+                        });
+                        let label = if is_multipage {
+                            format!("Page {cur}/{total}")
+                        } else if playing {
                             format!("⏸ {cur}/{total}")
                         } else {
                             format!("▶ {cur}/{total}")
                         };
+                        let speed_label = format!("{}×", self.anim_speed);
                         el.child(self.hud_pill_button_owned(
                             "anim-toggle-btn",
                             label,
                             theme,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(move |this, _, _, cx| {
+                                if is_multipage {
+                                    if let Some(d) = &this.active_display {
+                                        let len = d.atlas_entry.anim_delays.len();
+                                        this.anim_frame_index = (this.anim_frame_index + 1) % len;
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
                                 if let Some(d) = &this.active_display
                                     && d.atlas_entry.anim_delays.len() > 1
                                 {
@@ -2154,6 +2461,63 @@ impl LumenViewer {
                                 }
                             }),
                         ))
+                        .when(!is_multipage, |el| {
+                            el.child(self.hud_pill_button_owned(
+                                "anim-speed-btn",
+                                speed_label,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.anim_speed = match this.anim_speed {
+                                        s if s < 0.4 => 0.5,
+                                        s if s < 0.8 => 1.0,
+                                        s if s < 1.5 => 2.0,
+                                        _ => 0.25,
+                                    };
+                                    if this.anim_playing
+                                        && let Some(d) = &this.active_display
+                                    {
+                                        let delays = d.atlas_entry.anim_delays.clone();
+                                        this.start_animation_loop(delays, cx);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(self.hud_pill_button(
+                            "anim-save-frame-btn",
+                            "Save Frame",
+                            theme,
+                            cx.listener(|this, _, _, _| {
+                                this.trigger_export_frame();
+                            }),
+                        ))
+                    })
+                    .when(!self.current_triage().is_empty(), |el| {
+                        let t = self.current_triage();
+                        let mut parts = Vec::new();
+                        if t.flag == CullFlag::Picked {
+                            parts.push("Pick".to_string());
+                        } else if t.flag == CullFlag::Rejected {
+                            parts.push("Reject".to_string());
+                        }
+                        if t.rating > 0 {
+                            parts.push(t.stars_label());
+                        }
+                        let badge_color = match t.flag {
+                            CullFlag::Picked => gpui::rgba(0x22C55EFF),
+                            CullFlag::Rejected => gpui::rgba(0xEF4444FF),
+                            CullFlag::Unflagged => gpui::rgba(0xF59E0BFF),
+                        };
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(badge_color)
+                                .child(parts.join(" ")),
+                        )
                     })
                     .when(self.slideshow_active, |el| {
                         let label = format!("Slideshow · {}s", self.config.slideshow_interval_secs);
@@ -2400,6 +2764,19 @@ impl LumenViewer {
                             }),
                         ))
                     })
+                    .child(self.hud_pill_button(
+                        "crop-privacy-btn",
+                        if self.strip_metadata {
+                            "Strip EXIF •"
+                        } else {
+                            "Keep EXIF"
+                        },
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.strip_metadata = !this.strip_metadata;
+                            cx.notify();
+                        }),
+                    ))
                     .child(
                         div()
                             .px(px(6.0))
@@ -2497,8 +2874,32 @@ impl LumenViewer {
             if let Some(v) = &exif.date_taken {
                 rows.push(("Date", v.clone()));
             }
+            if let Some(v) = &exif.exposure_bias {
+                rows.push(("Exposure", v.clone()));
+            }
+            if let Some(v) = &exif.metering_mode {
+                rows.push(("Metering", v.clone()));
+            }
+            if let Some(v) = &exif.flash {
+                rows.push(("Flash", v.clone()));
+            }
+            if let Some(v) = &exif.white_balance {
+                rows.push(("WB", v.clone()));
+            }
+            if let Some(v) = &exif.software {
+                rows.push(("Software", v.clone()));
+            }
+            if let Some(v) = &exif.copyright {
+                rows.push(("Copyright", v.clone()));
+            }
             rows.push(("Orientation", format!("{:?}", exif.orientation)));
         }
+
+        let gps_coords = matching.and_then(|(_, exif, _)| exif.gps_lat_lon);
+        let all_tags: Vec<(String, String)> = matching
+            .map(|(_, exif, _)| exif.all_tags.clone())
+            .unwrap_or_default();
+        let show_all_tags = self.inspector_show_all_tags;
 
         let active_path = self.active_key.as_ref().map(|k| k.path.clone());
 
@@ -2587,6 +2988,87 @@ impl LumenViewer {
                             )
                     })),
             )
+            .when_some(gps_coords, |el, (lat, lon)| {
+                let lat_dir = if lat >= 0.0 { 'N' } else { 'S' };
+                let lon_dir = if lon >= 0.0 { 'E' } else { 'W' };
+                let label = format!("{:.4}° {lat_dir}, {:.4}° {lon_dir}", lat.abs(), lon.abs());
+                let osm_url = format!(
+                    "https://www.openstreetmap.org/?mlat={lat:.6}&mlon={lon:.6}#map=15/{lat:.6}/{lon:.6}"
+                );
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(label),
+                        )
+                        .child(self.hud_pill_button(
+                            "insp-open-map",
+                            "Open Map",
+                            theme,
+                            cx.listener(move |this, _, _, _| {
+                                let _ = this.cmd_tx.send(UiCommand::OpenExternalUrl(osm_url.clone()));
+                            }),
+                        )),
+                )
+            })
+            .when(!all_tags.is_empty(), |el| {
+                let count = all_tags.len();
+                let header = if show_all_tags {
+                    format!("Hide Raw Tags ({count})")
+                } else {
+                    format!("All Tags ({count})")
+                };
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(self.hud_pill_button_owned(
+                            "insp-toggle-tags",
+                            header,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.inspector_show_all_tags = !this.inspector_show_all_tags;
+                                cx.notify();
+                            }),
+                        ))
+                        .when(show_all_tags, |el| {
+                            el.child(
+                                div()
+                                    .max_h(px(180.0))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .children(all_tags.into_iter().take(24).map(|(k, v)| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .child(k),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_primary)
+                                                    .child(v),
+                                            )
+                                    })),
+                            )
+                        }),
+                )
+            })
             .when_some(active_path, |el, path| {
                 let p_copy = path.clone();
                 let p_reveal = path;
@@ -2908,6 +3390,16 @@ impl LumenViewer {
                         cx.listener(|this, _, _, cx| this.toggle_crop_mode(cx)),
                     ))
                     .child(self.hud_pill_button(
+                        "annotate-toggle",
+                        if self.annotate.active {
+                            "Markup •"
+                        } else {
+                            "Markup"
+                        },
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_annotate(cx)),
+                    ))
+                    .child(self.hud_pill_button(
                         "info-toggle",
                         if self.inspector_visible { "Info •" } else { "Info" },
                         theme,
@@ -3152,6 +3644,156 @@ impl LumenViewer {
         }
     }
 
+    fn render_annotate_toolbar(
+        &self,
+        theme: LumenTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let active_tool = self.annotate.tool;
+        let active_color = self.annotate.color;
+        let stroke_label = self.annotate.stroke_label();
+        let right_reserve = if self.inspector_visible {
+            INSPECTOR_WIDTH_PX
+        } else {
+            0.0
+        };
+
+        div()
+            .id("lumen-annotate-toolbar")
+            .absolute()
+            .top(px(58.0))
+            .left_0()
+            .right(px(right_reserve))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_solid)
+                    .border_1()
+                    .border_color(theme.border)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(AnnotationTool::ALL.into_iter().map(|tool| {
+                        let sel = tool == active_tool;
+                        div()
+                            .id(("ann-tool", tool as usize))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .text_xs()
+                            .cursor_pointer()
+                            .bg(if sel {
+                                theme.accent
+                            } else {
+                                theme.surface_solid
+                            })
+                            .text_color(if sel {
+                                theme.accent_text
+                            } else {
+                                theme.text_primary
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.annotate.tool = tool;
+                                this.annotate.editing_text = None;
+                                cx.notify();
+                            }))
+                            .child(tool.label())
+                    }))
+                    .child(self.hud_divider(theme))
+                    .children(AnnotationColor::ALL.into_iter().map(|col| {
+                        let sel = col == active_color;
+                        div()
+                            .id(("ann-color", col as usize))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(gpui::rgba(col.hex_u32()))
+                            .border(if sel { px(2.0) } else { px(1.0) })
+                            .border_color(if sel {
+                                theme.text_primary
+                            } else {
+                                theme.border
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.annotate.color = col;
+                                cx.notify();
+                            }))
+                    }))
+                    .child(self.hud_pill_button_owned(
+                        "ann-stroke-btn",
+                        stroke_label.to_string(),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.annotate.cycle_stroke();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.hud_divider(theme))
+                    .child(self.hud_pill_button(
+                        "ann-undo-btn",
+                        "Undo",
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.annotate.undo();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.hud_pill_button(
+                        "ann-redo-btn",
+                        "Redo",
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.annotate.redo();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.hud_pill_button(
+                        "ann-clear-btn",
+                        "Clear",
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.annotate.clear();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.hud_pill_button(
+                        "ann-copy-btn",
+                        "Copy PNG",
+                        theme,
+                        cx.listener(|this, _, _, _| {
+                            if let Some(key) = this.active_key.clone() {
+                                let _ = this.cmd_tx.send(UiCommand::CopyImageToClipboard {
+                                    key,
+                                    transform: this.camera.transform,
+                                    annotations: this.annotate.items.clone(),
+                                });
+                            }
+                        }),
+                    ))
+                    .child(self.hud_pill_button(
+                        "ann-save-btn",
+                        "Save As",
+                        theme,
+                        cx.listener(|this, _, _, _| this.trigger_save_as()),
+                    ))
+                    .child(self.hud_pill_button(
+                        "ann-done-btn",
+                        "Done",
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_annotate(cx)),
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn render_grid_overview(
         &mut self,
         theme: LumenTheme,
@@ -3163,13 +3805,29 @@ impl LumenViewer {
         let cols = self.grid.columns(width);
         let cell_w = self.grid.cell_width(width);
         let scroll_off = self.grid.scroll_offset_px;
-        let range = self.grid.visible_range(total, width, height);
+        let filtered_indices: Vec<usize> = (0..total)
+            .filter(|&i| {
+                let st = self
+                    .entries
+                    .get(i)
+                    .and_then(|e| self.triage.get(&e.path).copied())
+                    .unwrap_or_default();
+                self.grid_filter.matches(st)
+            })
+            .collect();
+        let shown_total = filtered_indices.len();
+        let range = self.grid.visible_range(shown_total, width, height);
         let selected_idx = self.grid.selected_index;
         let active_idx = self.active_index;
         let sort_label = self.config.sort_order.label();
 
         let mut cards = Vec::with_capacity(range.len());
-        for idx in range {
+        for (pos, &idx) in filtered_indices
+            .iter()
+            .enumerate()
+            .skip(range.start)
+            .take(range.len())
+        {
             let Some(entry) = self.entries.get(idx) else {
                 continue;
             };
@@ -3178,11 +3836,12 @@ impl LumenViewer {
                 .atlas
                 .get_thumbnail(&key)
                 .map(|t| (t.image.clone(), t.width, t.height));
-            let row = idx / cols;
-            let col = idx % cols;
+            let row = pos / cols;
+            let col = pos % cols;
             let left_px = GridViewState::PAD_X + col as f32 * (cell_w + GridViewState::CELL_GAP);
             let top_px =
                 GridViewState::PAD_Y + row as f32 * GridViewState::ROW_STRIDE - scroll_off;
+            let st = self.triage.get(&entry.path).copied().unwrap_or_default();
             cards.push((
                 idx,
                 entry.file_name.clone(),
@@ -3191,6 +3850,7 @@ impl LumenViewer {
                 thumb,
                 idx == selected_idx,
                 active_idx == Some(idx),
+                st,
             ));
         }
 
@@ -3236,6 +3896,31 @@ impl LumenViewer {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .child(self.hud_pill_button_owned(
+                                "grid-filter-btn",
+                                format!("Filter: {}", self.grid_filter.label()),
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.grid_filter = this.grid_filter.next();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.hud_pill_button(
+                                "grid-trash-rej-btn",
+                                "Trash Rejected",
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.trash_rejected_batch(window, cx);
+                                }),
+                            ))
+                            .child(self.hud_pill_button(
+                                "grid-copy-pick-btn",
+                                "Copy Picked",
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.copy_picked_batch(window, cx);
+                                }),
+                            ))
                             .child(self.hud_pill_button_owned(
                                 "grid-sort-btn",
                                 format!("Sort: {sort_label}"),
@@ -3301,9 +3986,13 @@ impl LumenViewer {
                         )
                     })
                     .children(cards.into_iter().map(
-                        move |(idx, name, left_px, top_px, thumb, is_selected, is_active)| {
+                        move |(idx, name, left_px, top_px, thumb, is_selected, is_active, st)| {
                             let border_color = if is_selected {
                                 theme.accent
+                            } else if st.flag == CullFlag::Picked {
+                                gpui::rgba(0x22C55EFF)
+                            } else if st.flag == CullFlag::Rejected {
+                                gpui::rgba(0xEF4444FF)
                             } else if is_active {
                                 theme.text_muted
                             } else {
@@ -3871,7 +4560,8 @@ impl LumenViewer {
                 .map(|t| (t.image.clone(), t.width, t.height));
             let left_px =
                 FilmstripState::STRIP_PAD_X + idx as f32 * FilmstripState::SLOT_STRIDE - scroll_off;
-            slots.push((idx, left_px, thumb, active_idx == Some(idx)));
+            let st = self.triage.get(&entry.path).copied().unwrap_or_default();
+            slots.push((idx, left_px, thumb, active_idx == Some(idx), st));
         }
 
         div()
@@ -3904,9 +4594,13 @@ impl LumenViewer {
                 this.request_visible_thumbnails();
                 cx.notify();
             }))
-            .children(slots.into_iter().map(move |(idx, left_px, thumb, is_active)| {
+            .children(slots.into_iter().map(move |(idx, left_px, thumb, is_active, st)| {
                 let border_color = if is_active {
                     theme.accent
+                } else if st.flag == CullFlag::Picked {
+                    gpui::rgba(0x22C55EFF)
+                } else if st.flag == CullFlag::Rejected {
+                    gpui::rgba(0xEF4444FF)
                 } else {
                     theme.border
                 };
@@ -4258,6 +4952,13 @@ impl Render for LumenViewer {
             (d.atlas_entry.image.clone(), rect, d.has_alpha, d.is_vector, z)
         });
 
+        let annotate_items = self.annotate.items.clone();
+        let annotate_draft = self.annotate.draft.clone();
+        let annotate_eff = self
+            .active_display
+            .as_ref()
+            .map(|d| self.camera.effective_image_size(d.native_size));
+
         let viewport_canvas = canvas(
             |bounds, _window, _cx| bounds,
             move |bounds, _, window, _cx| {
@@ -4295,6 +4996,18 @@ impl Render for LumenViewer {
                     if let Some(crop_local) = crop_rect_local {
                         paint_crop_overlay(window, bounds, crop_local, &theme);
                     }
+                    if let Some(eff) = annotate_eff
+                        && (!annotate_items.is_empty() || annotate_draft.is_some())
+                    {
+                        paint_annotations(
+                            window,
+                            bounds,
+                            rect,
+                            eff,
+                            &annotate_items,
+                            annotate_draft.as_ref(),
+                        );
+                    }
                 }
             },
         )
@@ -4315,6 +5028,10 @@ impl Render for LumenViewer {
             .crop
             .active
             .then(|| self.render_crop_toolbar(theme, cx));
+        let annotate_bar_el = self
+            .annotate
+            .active
+            .then(|| self.render_annotate_toolbar(theme, cx));
         let loupe_el = if self.picker_active {
             self.picker_patch
                 .clone()
@@ -4387,6 +5104,22 @@ impl Render for LumenViewer {
                     cx.notify();
                     return;
                 }
+                if this.annotate.active
+                    && let Some(mut draft) = this.annotate.draft.take()
+                    && let Some(d) = &this.active_display
+                {
+                    let (ix, iy) = this.camera.cursor_to_image_pixel_unclamped(
+                        local,
+                        this.last_viewport_logical,
+                        this.last_scale_factor,
+                        d.native_size,
+                    );
+                    draft.x1 = ix;
+                    draft.y1 = iy;
+                    this.annotate.draft = Some(draft);
+                    cx.notify();
+                    return;
+                }
                 if this.picker_active {
                     this.maybe_sample_color_at(local);
                     cx.notify();
@@ -4445,6 +5178,43 @@ impl Render for LumenViewer {
                             return;
                         }
                     }
+                    if this.annotate.active
+                        && let Some(d) = &this.active_display
+                    {
+                        let (ix, iy) = this.camera.cursor_to_image_pixel_unclamped(
+                            local_cursor,
+                            this.last_viewport_logical,
+                            this.last_scale_factor,
+                            d.native_size,
+                        );
+                        if this.annotate.tool == AnnotationTool::Text {
+                            let idx = this.annotate.items.len();
+                            this.annotate.commit(AnnotationItem {
+                                tool: AnnotationTool::Text,
+                                x0: ix,
+                                y0: iy,
+                                x1: ix,
+                                y1: iy,
+                                color: this.annotate.color,
+                                stroke_px: this.annotate.stroke_px,
+                                text: String::new(),
+                            });
+                            this.annotate.editing_text = Some(idx);
+                            cx.notify();
+                            return;
+                        }
+                        this.annotate.draft = Some(AnnotationItem {
+                            tool: this.annotate.tool,
+                            x0: ix,
+                            y0: iy,
+                            x1: ix,
+                            y1: iy,
+                            color: this.annotate.color,
+                            stroke_px: this.annotate.stroke_px,
+                            text: String::new(),
+                        });
+                        return;
+                    }
                     if this.crop.active
                         && let Some(d) = &this.active_display
                     {
@@ -4485,6 +5255,13 @@ impl Render for LumenViewer {
                 cx.listener(|this, _: &MouseUpEvent, _, _| {
                     this.dragging_pan = false;
                     this.crop.drag = None;
+                    if let Some(draft) = this.annotate.draft.take() {
+                        let dx = (draft.x1 - draft.x0).abs();
+                        let dy = (draft.y1 - draft.y0).abs();
+                        if dx >= 2.0 || dy >= 2.0 {
+                            this.annotate.commit(draft);
+                        }
+                    }
                     if let Some(cmp) = this.compare.as_mut() {
                         cmp.dragging_split = false;
                     }
@@ -4650,7 +5427,50 @@ impl Render for LumenViewer {
                     .child(self.render_bottom_hud(theme, cx))
             })
             .when_some(compare_bar_el, |el, bar| el.child(bar))
+            .when_some(annotate_bar_el, |el, bar| el.child(bar))
             .when_some(crop_bar_el, |el, bar| el.child(bar))
+            .children(self.annotate.items.iter().enumerate().filter_map(|(i, it)| {
+                if it.tool != AnnotationTool::Text {
+                    return None;
+                }
+                let d = self.active_display.as_ref()?;
+                let (ew, eh) = self.camera.effective_image_size(d.native_size);
+                let (ix, iy, dw, dh) = self.camera.image_rect_logical(
+                    self.last_viewport_logical,
+                    self.last_scale_factor,
+                    d.native_size,
+                );
+                let sx = ix + (it.x0 / ew.max(1) as f32) * dw;
+                let sy = iy + (it.y0 / eh.max(1) as f32) * dh;
+                let editing = self.annotate.editing_text == Some(i);
+                let label = if editing {
+                    format!("{}▏", it.text)
+                } else {
+                    it.text.clone()
+                };
+                if label.is_empty() && !editing {
+                    return None;
+                }
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(sx))
+                        .top(px(sy))
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(gpui::rgba(0x0F172AD8))
+                        .border_1()
+                        .border_color(if editing {
+                            theme.accent
+                        } else {
+                            gpui::rgba(it.color.hex_u32())
+                        })
+                        .text_xs()
+                        .text_color(gpui::rgba(it.color.hex_u32()))
+                        .child(label),
+                )
+            }))
             .when_some(loupe_el, |el, loupe| el.child(loupe))
             .when_some(self.toast.clone(), |el, toast| {
                 el.child(self.render_toast(&toast, theme, cx))
