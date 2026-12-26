@@ -1,6 +1,8 @@
 pub mod animation;
 #[cfg(feature = "avif")]
 pub mod avif;
+#[cfg(feature = "heif")]
+pub mod heif;
 pub mod bgra;
 pub mod cms;
 pub mod decoder;

@@ -122,6 +122,16 @@ pub(crate) fn decode_full_raster_oriented(
             // jxl-oxide already applies container orientation.
             return Ok((jxl.width, jxl.height, first, jxl.has_alpha));
         }
+        #[cfg(feature = "heif")]
+        ImageFormat::Heif => {
+            let (w, h, b, a, _) = crate::heif::decode_heif_bgra(
+                bytes,
+                apply_icc,
+                &lumen_core::GenerationTracker::never_cancelled(),
+            )?;
+            // libheif already applies ISOBMFF irot/imir orientation transforms.
+            return Ok((w, h, b, a));
+        }
         _ => LumenDecoder::decode_fallback_bgra(bytes)?,
     };
     let (nw, nh, oriented) = apply_exif_orientation_bgra(raw_w, raw_h, raw_bgra, orientation);
@@ -402,11 +412,42 @@ impl LumenDecoder {
         {
             return ImageFormat::Jxl;
         }
-        // AVIF ISOBMFF ftyp brand check.
+        // AVIF / HEIC / HEIF ISOBMFF ftyp brand check.
         if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-            let brand = &bytes[8..12];
-            if brand == b"avif" || brand == b"avis" || brand == b"mif1" {
+            let ftyp_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            let ftyp_end = ftyp_size.min(bytes.len()).min(64);
+            let major = &bytes[8..12];
+            let is_avif_brand = |b: &[u8]| b == b"avif" || b == b"avis";
+            let is_heif_brand = |b: &[u8]| {
+                matches!(
+                    b,
+                    b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
+                )
+            };
+            if is_avif_brand(major) {
                 return ImageFormat::Avif;
+            }
+            if is_heif_brand(major) {
+                return ImageFormat::Heif;
+            }
+            if major == b"mif1" || major == b"msf1" {
+                let mut pos = 16;
+                while pos + 4 <= ftyp_end {
+                    let compat = &bytes[pos..pos + 4];
+                    if is_avif_brand(compat) {
+                        return ImageFormat::Avif;
+                    }
+                    if is_heif_brand(compat) {
+                        return ImageFormat::Heif;
+                    }
+                    pos += 4;
+                }
+                if let Some(ext) = path.extension().and_then(|e| e.to_str())
+                    && ext.eq_ignore_ascii_case("avif")
+                {
+                    return ImageFormat::Avif;
+                }
+                return ImageFormat::Heif;
             }
         }
         // SVG / SVGZ sniffing.
@@ -608,6 +649,39 @@ impl LumenDecoder {
         Ok(out)
     }
 
+    /// Renders and encodes the transformed image as a high-quality RGB JPEG (alpha composited
+    /// over white, longest edge capped at 4800 px) ready for embedding in a print PDF.
+    pub fn encode_print_jpeg_bytes(
+        &self,
+        source: &dyn TileSource,
+        transform: TransformState,
+    ) -> Result<(Vec<u8>, u32, u32), LumenError> {
+        let (nw, nh) = source.native_size();
+        let (ew, eh) = transform.effective_size(nw, nh);
+        let (target_w, target_h) = fit_within_bounds(ew, eh, 4800, 4800);
+        let frame = source.render_viewport_frame(target_w, target_h, transform, true)?;
+        let (w, h) = (frame.width, frame.height);
+        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+        for (dst, px) in rgb
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(frame.pixels.as_chunks::<4>().0)
+        {
+            let a = px[3] as u32;
+            let inv = 255 - a;
+            let r = ((px[2] as u32 * a + 255 * inv + 127) / 255) as u8;
+            let g = ((px[1] as u32 * a + 255 * inv + 127) / 255) as u8;
+            let b = ((px[0] as u32 * a + 255 * inv + 127) / 255) as u8;
+            *dst = [r, g, b];
+        }
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 95)
+            .encode(&rgb, w, h, ColorType::Rgb8.into())
+            .map_err(|e| LumenError::Export(format!("Print JPEG encode failed: {e}")))?;
+        Ok((out, w, h))
+    }
+
     /// Generates a non-colliding sibling path for non-destructive crop/copy export.
     pub fn non_destructive_export_path(
         original: &Path,
@@ -663,6 +737,7 @@ impl ImageDecoder for LumenDecoder {
             ImageFormat::Svg => cfg!(feature = "svg"),
             ImageFormat::Jxl => cfg!(feature = "jxl"),
             ImageFormat::Avif => cfg!(feature = "avif"),
+            ImageFormat::Heif => cfg!(feature = "heif"),
             ImageFormat::Raw => cfg!(feature = "raw"),
             ImageFormat::Other => false,
             _ => true,
@@ -1172,6 +1247,57 @@ impl ImageDecoder for LumenDecoder {
             #[cfg(not(feature = "avif"))]
             {
                 return Err(LumenError::UnsupportedFormat("AVIF codec feature disabled".into()));
+            }
+        }
+
+        // HEIC / HEIF path via lazy runtime `libheif.so.1` (orientation applied by libheif).
+        if format == ImageFormat::Heif {
+            #[cfg(feature = "heif")]
+            {
+                let (nw, nh, bgra, has_alpha, color_space) =
+                    crate::heif::decode_heif_bgra(&bytes, req.apply_icc_to_srgb, cancel)?;
+                if let Some((tw, th)) = req.target_viewport_px
+                    && should_use_lazy_raster(nw, nh, bytes.len())
+                {
+                    let (fit_w, fit_h) = fit_within_bounds(nw, nh, tw, th);
+                    let preview = resize_u8x4(nw, nh, &bgra, fit_w, fit_h, true, has_alpha)?;
+                    drop(bgra);
+                    return Ok(build_lazy_raster_asset(
+                        req.key.clone(),
+                        format,
+                        bytes,
+                        nw,
+                        nh,
+                        ExifOrientation::Normal,
+                        has_alpha,
+                        color_space,
+                        req.apply_icc_to_srgb,
+                        fit_w,
+                        fit_h,
+                        preview,
+                    ));
+                }
+                let source = Arc::new(RasterTileSource::with_alpha(nw, nh, bgra, has_alpha));
+                let initial_frame = make_initial_frame(source.as_ref(), req.target_viewport_px)?;
+                return Ok(DecodedAsset {
+                    key: req.key.clone(),
+                    info: ProbeInfo {
+                        format,
+                        native_width: nw,
+                        native_height: nh,
+                        orientation: ExifOrientation::Normal,
+                        has_alpha,
+                        is_animated: false,
+                        color_space,
+                        is_raw_preview_available: false,
+                    },
+                    source,
+                    initial_frame,
+                });
+            }
+            #[cfg(not(feature = "heif"))]
+            {
+                return Err(LumenError::UnsupportedFormat("HEIF codec feature disabled".into()));
             }
         }
 
@@ -1748,5 +1874,43 @@ mod tests {
         assert_eq!(sample[0], [30, 170, 210, 255]);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sniff_distinguishes_avif_and_heif_isobmff_brands() {
+        assert_eq!(
+            LumenDecoder::sniff_format(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avif", Path::new("a.bin")),
+            ImageFormat::Avif
+        );
+        assert_eq!(
+            LumenDecoder::sniff_format(b"\x00\x00\x00\x1cftypheic\x00\x00\x00\x00heic", Path::new("a.bin")),
+            ImageFormat::Heif
+        );
+        assert_eq!(
+            LumenDecoder::sniff_format(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00heic", Path::new("a.bin")),
+            ImageFormat::Heif
+        );
+        assert_eq!(
+            LumenDecoder::sniff_format(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00avif", Path::new("a.bin")),
+            ImageFormat::Avif
+        );
+        assert_eq!(
+            LumenDecoder::sniff_format(b"", Path::new("photo.hif")),
+            ImageFormat::Heif
+        );
+    }
+
+    #[test]
+    fn encode_print_jpeg_composites_alpha_over_white_and_rotates() {
+        // 4x2 transparent image -> rotated 90 CW becomes 2x4 white JPEG.
+        let src = RasterTileSource::with_alpha(4, 2, [0, 0, 0, 0].repeat(8), true);
+        let mut t = TransformState::default();
+        t.rotate_cw();
+        let (jpeg, w, h) = LumenDecoder::new().encode_print_jpeg_bytes(&src, t).unwrap();
+        assert_eq!((w, h), (2, 4));
+        let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (2, 4));
+        let p = decoded.get_pixel(0, 0).0;
+        assert!(p[0] > 245 && p[1] > 245 && p[2] > 245, "expected white, got {p:?}");
     }
 }

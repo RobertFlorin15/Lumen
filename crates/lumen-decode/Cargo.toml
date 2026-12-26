@@ -17,8 +17,9 @@ svg = ["dep:resvg"]
 jxl = ["dep:jxl-oxide"]
 avif = ["dep:avif-parse", "dep:rav1d", "dep:yuv"]
 avif-asm = ["avif", "rav1d/asm"]
+heif = ["dep:libc"]
 raw = ["dep:rawler"]
-formats-full = ["svg", "jxl", "avif", "raw"]
+formats-full = ["svg", "jxl", "avif", "heif", "raw"]
 
 [dependencies]
 lumen-core.workspace = true
@@ -38,6 +39,7 @@ jxl-oxide = { workspace = true, optional = true }
 avif-parse = { workspace = true, optional = true }
 rav1d = { workspace = true, optional = true }
 yuv = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
 rawler = { workspace = true, optional = true }
 
 [dev-dependencies]
