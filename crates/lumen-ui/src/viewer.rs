@@ -8,9 +8,9 @@ use gpui::{
     App, Bounds, BoxShadow, ClipboardItem, Context, Corners, CursorStyle, Decorations,
     ExternalPaths, FocusHandle, Focusable, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PinchEvent, Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta, ScrollEvent, Size,
-    StatefulInteractiveElement, Styled, TouchPhase, Window, canvas, div, point,
-    prelude::FluentBuilder, px, size, transparent_black,
+    PinchEvent, Pixels, Point, Render, RenderImage, ResizeEdge, Rgba, ScrollDelta, ScrollEvent,
+    Size, StatefulInteractiveElement, Styled, Svg, TouchPhase, Window, canvas, div, point,
+    prelude::FluentBuilder, px, size, svg, transparent_black,
 };
 use lumen_core::{
     AnnotationColor, AnnotationItem, AnnotationTool, ColorSpaceInfo, CompareLayout, CropAspect,
@@ -28,6 +28,7 @@ use crate::atlas::{
 use crate::crop::{CropDrag, CropState};
 use crate::filmstrip::FilmstripState;
 use crate::grid::GridViewState;
+use crate::icons;
 use crate::inspector::{INSPECTOR_WIDTH_PX, format_file_size, paint_histogram};
 use crate::palette::{
     ModalKind, PALETTE_COMMANDS, PaletteCommand, SHORTCUT_GROUPS, filter_commands, filter_entries,
@@ -47,6 +48,53 @@ const RAW_AUTO_DEVELOP_DELAY: Duration = Duration::from_millis(400);
 const CSD_SHADOW_INSET_PX: f32 = 10.0;
 const CSD_CORNER_RADIUS_PX: f32 = 12.0;
 const LOUPE_PATCH_SIDE: u32 = 11;
+const TOP_BAR_HEIGHT: f32 = 36.0;
+const BOTTOM_BAR_HEIGHT: f32 = 40.0;
+/// Gap between the photo's edges and the tools floating over it.
+const FLOAT_GAP: f32 = 10.0;
+/// Below this width the bottom bar drops the counter and the `−` / `+` buttons.
+const BAR_WIDE_WIDTH: f32 = 600.0;
+/// Below this width the bottom bar's tools move into the `⋯` menu.
+const BAR_TOOLS_WIDTH: f32 = 400.0;
+
+#[derive(Clone, Copy)]
+enum MenuItem {
+    Command(&'static str, &'static str, PaletteCommand),
+    AllCommands,
+    Separator,
+}
+
+/// Listed at the top of the `⋯` menu only while the bar is too narrow to show them.
+const MORE_MENU_TOOLS: &[MenuItem] = &[
+    MenuItem::Command("Crop", "Ctrl+E", PaletteCommand::ToggleCrop),
+    MenuItem::Command("Markup", "A", PaletteCommand::ToggleAnnotate),
+    MenuItem::Command("Compare", "C", PaletteCommand::ToggleCompare),
+    MenuItem::Command("Info", "I", PaletteCommand::ToggleInspector),
+    MenuItem::Separator,
+];
+
+const MORE_MENU: &[MenuItem] = &[
+    MenuItem::Command("Pick color", "P", PaletteCommand::TogglePicker),
+    MenuItem::Separator,
+    MenuItem::Command("Rotate right", "R", PaletteCommand::RotateCw),
+    MenuItem::Command("Rotate left", "Shift+R", PaletteCommand::RotateCcw),
+    MenuItem::Command("Flip horizontal", "H", PaletteCommand::FlipH),
+    MenuItem::Separator,
+    MenuItem::Command("Filmstrip", "B", PaletteCommand::ToggleFilmstrip),
+    MenuItem::Command("All photos", "Ctrl+G", PaletteCommand::ToggleGrid),
+    MenuItem::Command("Pixel grid (400%+)", "G", PaletteCommand::TogglePixelGrid),
+    MenuItem::Separator,
+    MenuItem::Command("Copy image", "Ctrl+C", PaletteCommand::CopyImage),
+    MenuItem::Command("Print…", "Ctrl+P", PaletteCommand::Print),
+    MenuItem::Command("Next theme", "T", PaletteCommand::CycleTheme),
+    MenuItem::AllCommands,
+    MenuItem::Separator,
+    MenuItem::Command("Move to trash", "Del", PaletteCommand::MoveToTrash),
+];
+
+fn line_icon(path: &'static str, color: Rgba) -> Svg {
+    svg().path(path).size(px(16.0)).flex_none().text_color(color)
+}
 
 pub type FirstFrameCallback = Box<dyn FnOnce(&mut Window, &mut App) + 'static>;
 
@@ -137,6 +185,7 @@ pub struct LumenViewer {
     hud_visible: bool,
     hud_hovered: bool,
     hud_deadline_gen: u64,
+    more_menu_open: bool,
     toast: Option<ToastState>,
     toast_gen: u64,
     first_frame_reported: bool,
@@ -221,6 +270,7 @@ impl LumenViewer {
             hud_visible: true,
             hud_hovered: false,
             hud_deadline_gen: 0,
+            more_menu_open: false,
             toast: None,
             toast_gen: 0,
             first_frame_reported: false,
@@ -284,7 +334,7 @@ impl LumenViewer {
                         self.filmstrip.ensure_index_visible(
                             idx,
                             self.entries.len(),
-                            self.last_window_content_logical.0,
+                            self.last_viewport_logical.0,
                         );
                     }
                 }
@@ -969,7 +1019,7 @@ impl LumenViewer {
             self.filmstrip.ensure_index_visible(
                 target,
                 self.entries.len(),
-                self.last_window_content_logical.0,
+                self.last_viewport_logical.0,
             );
             self.request_visible_thumbnails();
         }
@@ -1592,7 +1642,7 @@ impl LumenViewer {
                 self.filmstrip.ensure_index_visible(
                     idx,
                     self.entries.len(),
-                    self.last_window_content_logical.0,
+                    self.last_viewport_logical.0,
                 );
             }
             self.request_visible_thumbnails();
@@ -1905,7 +1955,7 @@ impl LumenViewer {
         }
         let range = self
             .filmstrip
-            .request_range(self.entries.len(), self.last_window_content_logical.0);
+            .request_range(self.entries.len(), self.last_viewport_logical.0);
         let mut batch = Vec::new();
         for idx in range {
             if let Some(entry) = self.entries.get(idx) {
@@ -2089,6 +2139,15 @@ impl LumenViewer {
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
+
+        // Any key closes the `⋯` menu; Escape does nothing else.
+        if self.more_menu_open {
+            self.more_menu_open = false;
+            cx.notify();
+            if key == "escape" {
+                return;
+            }
+        }
 
         // 1. Active modal overlay consumes all keyboard input.
         if self.modal.is_some() {
@@ -2582,40 +2641,15 @@ impl LumenViewer {
         }
     }
 
-    fn render_header_bar(&self, theme: LumenTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// Window title bar: status chips, the file name, and the window controls.
+    fn render_top_bar(
+        &self,
+        theme: LumenTheme,
+        overlay: bool,
+        right_reserve: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let filename = self.current_file_name().unwrap_or("Lumen").to_string();
-        let meta_badge = match &self.active_display {
-            Some(d) => {
-                let (ew, eh) = self.camera.effective_image_size(d.native_size);
-                let zoom_pct = self.camera.zoom_percent(
-                    self.last_viewport_logical,
-                    self.last_scale_factor,
-                    d.native_size,
-                );
-                let counter = match self.active_index {
-                    Some(i) if !self.entries.is_empty() => {
-                        format!("{} / {}  ·  ", i + 1, self.entries.len())
-                    }
-                    _ => String::new(),
-                };
-                let cs_part = d
-                    .color_space
-                    .badge_label()
-                    .map(|l| format!("  ·  {l}"))
-                    .unwrap_or_default();
-                format!(
-                    "{counter}{}  ·  {ew} × {eh}  ·  {zoom_pct}%{cs_part}",
-                    d.format.display_name()
-                )
-            }
-            None => String::new(),
-        };
-
-        let right_reserve = if self.inspector_visible {
-            INSPECTOR_WIDTH_PX + 14.0
-        } else {
-            14.0
-        };
         let is_raw_preview = self.active_display.as_ref().is_some_and(|d| d.is_raw_preview);
         let anim_info = self.active_display.as_ref().and_then(|d| {
             let count = d.atlas_entry.anim_delays.len();
@@ -2625,18 +2659,15 @@ impl LumenViewer {
         div()
             .id("lumen-header")
             .absolute()
-            .top(px(10.0))
-            .left(px(14.0))
+            .top_0()
+            .left_0()
             .right(px(right_reserve))
-            .h(px(40.0))
-            .px(px(12.0))
+            .h(px(TOP_BAR_HEIGHT))
+            .px(px(6.0))
             .flex()
             .items_center()
-            .justify_between()
-            .rounded(px(10.0))
-            .bg(theme.surface)
-            .border_1()
-            .border_color(theme.border)
+            .gap(px(8.0))
+            .when(overlay, |el| el.bg(theme.canvas_bg))
             .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                 this.hud_hovered = *hovered;
             }))
@@ -2655,29 +2686,9 @@ impl LumenViewer {
                 }
             })
             .child(
+                // The two `flex_1` sides keep the file name centred.
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(filename),
-                    )
-                    .when(!meta_badge.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(meta_badge),
-                        )
-                    }),
-            )
-            .child(
-                div()
+                    .flex_1()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
@@ -2803,49 +2814,38 @@ impl LumenViewer {
                             }),
                         ))
                     })
-                    .child(self.hud_pill_button(
-                        "palette-btn",
-                        "⌘",
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.open_command_palette(cx);
-                        }),
-                    ))
-                    .when(self.active_display.is_some(), |el| {
-                        el.child(self.hud_pill_button(
-                            "print-btn",
-                            "Print",
-                            theme,
-                            cx.listener(|this, _, _, _| {
-                                this.trigger_print();
-                            }),
-                        ))
-                    })
-                    .child(self.hud_pill_button(
-                        "theme-btn",
-                        self.theme_kind.label(),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.cycle_theme(cx);
-                        }),
-                    ))
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .text_color(theme.text_primary)
+                    .child(filename),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_end()
                     .child(self.window_control_button(
                         "win-min",
-                        "−",
+                        icons::MINUS,
                         theme,
                         false,
                         |_, window, _| window.minimize_window(),
                     ))
                     .child(self.window_control_button(
                         "win-max",
-                        "□",
+                        icons::MAXIMIZE,
                         theme,
                         false,
                         |_, window, _| window.zoom_window(),
                     ))
                     .child(self.window_control_button(
                         "win-close",
-                        "×",
+                        icons::CLOSE,
                         theme,
                         true,
                         |_, window, _| window.remove_window(),
@@ -2854,7 +2854,12 @@ impl LumenViewer {
             .into_any_element()
     }
 
-    fn render_compare_bar(&self, theme: LumenTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_compare_bar(
+        &self,
+        theme: LumenTheme,
+        top: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let Some(cmp) = &self.compare else {
             return div().into_any_element();
         };
@@ -2874,18 +2879,13 @@ impl LumenViewer {
             CompareLayout::SideBySide => "Split",
             CompareLayout::SplitSlider => "Side by Side",
         };
-        let right_reserve = if self.inspector_visible {
-            INSPECTOR_WIDTH_PX
-        } else {
-            0.0
-        };
 
         div()
             .id("lumen-compare-bar")
             .absolute()
-            .top(px(58.0))
+            .top(px(top))
             .left_0()
-            .right(px(right_reserve))
+            .right_0()
             .flex()
             .justify_center()
             .child(
@@ -2941,17 +2941,12 @@ impl LumenViewer {
             .into_any_element()
     }
 
-    fn render_crop_toolbar(&self, theme: LumenTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let bottom_px = if self.filmstrip.visible {
-            FilmstripState::STRIP_HEIGHT + 60.0
-        } else {
-            60.0
-        };
-        let right_reserve = if self.inspector_visible {
-            INSPECTOR_WIDTH_PX
-        } else {
-            0.0
-        };
+    fn render_crop_toolbar(
+        &self,
+        theme: LumenTheme,
+        bottom: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let bounds = self
             .active_display
             .as_ref()
@@ -2969,9 +2964,9 @@ impl LumenViewer {
         div()
             .id("lumen-crop-toolbar")
             .absolute()
-            .bottom(px(bottom_px))
+            .bottom(px(bottom))
             .left_0()
-            .right(px(right_reserve))
+            .right_0()
             .flex()
             .justify_center()
             .child(
@@ -3085,12 +3080,12 @@ impl LumenViewer {
             .into_any_element()
     }
 
-    fn render_inspector_panel(&self, theme: LumenTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let strip_reserve = if self.filmstrip.visible {
-            FilmstripState::STRIP_HEIGHT
-        } else {
-            0.0
-        };
+    fn render_inspector_panel(
+        &self,
+        theme: LumenTheme,
+        rounding: Pixels,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let matching = self
             .inspector_data
             .as_ref()
@@ -3098,7 +3093,6 @@ impl LumenViewer {
         let hist_opt = matching.map(|(_, _, h)| h.clone());
         let log_scale = self.inspector_log_scale;
 
-        let filename = self.current_file_name().unwrap_or("—").to_string();
         let format_label = self
             .active_display
             .as_ref()
@@ -3111,9 +3105,8 @@ impl LumenViewer {
             .unwrap_or_else(|| "sRGB".into());
 
         let mut rows: Vec<(&'static str, String)> = Vec::new();
-        rows.push(("File", filename));
         rows.push(("Format", format_label.to_string()));
-        rows.push(("Color Space", color_label));
+        rows.push(("Color space", color_label));
         if let Some(d) = &self.active_display {
             let (ew, eh) = self.camera.effective_image_size(d.native_size);
             let mp = (ew as f64 * eh as f64) / 1_000_000.0;
@@ -3181,15 +3174,15 @@ impl LumenViewer {
             .absolute()
             .top_0()
             .right_0()
-            .bottom(px(strip_reserve))
+            .bottom_0()
             .w(px(INSPECTOR_WIDTH_PX))
             .bg(theme.surface_solid)
-            .border_l_1()
-            .border_color(theme.border)
-            .p(px(14.0))
+            .rounded_tr(rounding)
+            .rounded_br(rounding)
+            .p(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(16.0))
             .overflow_hidden()
             .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                 this.hud_hovered = *hovered;
@@ -3202,10 +3195,10 @@ impl LumenViewer {
                     .justify_between()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
-                            .child("Inspector"),
+                            .child("Info"),
                     )
                     .child(self.hud_pill_button(
                         "insp-scale-btn",
@@ -3219,11 +3212,9 @@ impl LumenViewer {
             )
             .child(
                 div()
-                    .h(px(110.0))
-                    .rounded(px(8.0))
+                    .h(px(64.0))
+                    .flex_none()
                     .overflow_hidden()
-                    .border_1()
-                    .border_color(theme.border)
                     .child(
                         canvas(
                             |bounds, _w, _cx| bounds,
@@ -3240,25 +3231,16 @@ impl LumenViewer {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .children(rows.into_iter().map(|(label, val)| {
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_muted)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_primary)
-                                    .child(val),
-                            )
+                            .text_size(px(13.0))
+                            .child(div().text_color(theme.text_muted).child(label))
+                            .child(div().text_color(theme.text_primary).child(val))
                     })),
             )
             .when_some(gps_coords, |el, (lat, lon)| {
@@ -3353,7 +3335,7 @@ impl LumenViewer {
                         .gap(px(6.0))
                         .child(self.hud_pill_button(
                             "insp-copy-path",
-                            "Copy Path",
+                            "Copy path",
                             theme,
                             cx.listener(move |this, _, window, cx| {
                                 this.copy_text_native(
@@ -3366,7 +3348,7 @@ impl LumenViewer {
                         ))
                         .child(self.hud_pill_button(
                             "insp-reveal-btn",
-                            "Reveal in Files",
+                            "Show in Files",
                             theme,
                             cx.listener(move |this, _, _, _| {
                                 let _ = this.cmd_tx.send(UiCommand::RevealInFileManager {
@@ -3481,253 +3463,394 @@ impl LumenViewer {
             .into_any_element()
     }
 
-    fn render_bottom_hud(&self, theme: LumenTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn pixel_grid_available(&self) -> bool {
+        self.compare.is_none()
+            && self.active_display.as_ref().is_some_and(|d| {
+                !d.is_vector
+                    && self.camera.resolved_zoom(
+                        self.last_viewport_logical,
+                        self.last_scale_factor,
+                        d.native_size,
+                    ) >= PIXEL_GRID_MIN_ZOOM
+            })
+    }
+
+    fn zoom_from_center(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let Some(native_size) = self.active_display.as_ref().map(|d| d.native_size) else {
+            return;
+        };
+        let center = (
+            self.last_viewport_logical.0 * 0.5,
+            self.last_viewport_logical.1 * 0.5,
+        );
+        self.camera.zoom_around_cursor(
+            factor,
+            center,
+            self.last_viewport_logical,
+            self.last_scale_factor,
+            native_size,
+        );
+        if factor < 1.0 {
+            self.sync_tier2_tiles();
+        } else {
+            self.maybe_request_higher_res_tier1();
+        }
+        cx.notify();
+    }
+
+    fn toggle_fit_100_from_center(&mut self, cx: &mut Context<Self>) {
+        let Some(native_size) = self.active_display.as_ref().map(|d| d.native_size) else {
+            return;
+        };
+        let center = (
+            self.last_viewport_logical.0 * 0.5,
+            self.last_viewport_logical.1 * 0.5,
+        );
+        self.camera.toggle_fit_100(
+            center,
+            self.last_viewport_logical,
+            self.last_scale_factor,
+            native_size,
+        );
+        self.maybe_request_higher_res_tier1();
+        cx.notify();
+    }
+
+    /// One labelled tool in the bottom bar. Its label turns accent while the tool is on.
+    fn bar_tool_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        theme: LumenTheme,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let color = if active { theme.accent } else { theme.text_muted };
+        let hover_color = if active { theme.accent } else { theme.text_primary };
+        div()
+            .id(id)
+            .h(px(28.0))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .rounded(px(5.0))
+            .text_size(px(13.0))
+            .text_color(color)
+            // A dark desktop accent reads dimmer than the muted labels, so fill it too.
+            .when(active, |el| el.bg(theme.surface_hover))
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.surface_hover).text_color(hover_color))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(on_click)
+            .child(label)
+    }
+
+    /// Bottom bar: position in the folder, the four main tools, zoom and `⋯`.
+    fn render_bottom_bar(
+        &self,
+        theme: LumenTheme,
+        overlay: bool,
+        bottom: f32,
+        right_reserve: f32,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let can_prev = self.active_index.is_some_and(|i| i > 0);
         let can_next = self
             .active_index
             .is_some_and(|i| i + 1 < self.entries.len());
-        let bottom_px = if self.filmstrip.visible {
-            FilmstripState::STRIP_HEIGHT + 14.0
-        } else {
-            14.0
-        };
-        let right_reserve = if self.inspector_visible {
-            INSPECTOR_WIDTH_PX
-        } else {
-            0.0
-        };
-        let show_grid_btn = self.active_display.as_ref().is_some_and(|d| {
-            !d.is_vector
-                && self.compare.is_none()
-                && self.camera.resolved_zoom(
-                    self.last_viewport_logical,
-                    self.last_scale_factor,
-                    d.native_size,
-                ) >= PIXEL_GRID_MIN_ZOOM
+        let wide = width >= BAR_WIDE_WIDTH;
+        let has_image = self.active_display.is_some();
+        let counter = self
+            .active_index
+            .filter(|_| wide && !self.entries.is_empty())
+            .map(|i| format!("{} / {}", i + 1, self.entries.len()));
+        let zoom_label = self.active_display.as_ref().map(|d| {
+            let pct = self.camera.zoom_percent(
+                self.last_viewport_logical,
+                self.last_scale_factor,
+                d.native_size,
+            );
+            format!("{pct}%")
         });
 
+        let position = div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(self.hud_icon_btn(
+                "nav-prev",
+                icons::PREV,
+                can_prev,
+                theme,
+                cx.listener(|this, _, window, cx| this.navigate_delta(-1, window, cx)),
+            ))
+            .when_some(counter, |el, counter| {
+                el.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(theme.text_muted)
+                        .child(counter),
+                )
+            })
+            .child(self.hud_icon_btn(
+                "nav-next",
+                icons::NEXT,
+                can_next,
+                theme,
+                cx.listener(|this, _, window, cx| this.navigate_delta(1, window, cx)),
+            ));
+
+        let tools = (width >= BAR_TOOLS_WIDTH).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(self.bar_tool_button(
+                    "crop-toggle",
+                    "Crop",
+                    self.crop.active,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.toggle_crop_mode(cx)),
+                ))
+                .child(self.bar_tool_button(
+                    "annotate-toggle",
+                    "Markup",
+                    self.annotate.active,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.toggle_annotate(cx)),
+                ))
+                .child(self.bar_tool_button(
+                    "compare-toggle",
+                    "Compare",
+                    self.compare.is_some(),
+                    theme,
+                    cx.listener(|this, _, _, cx| this.toggle_compare_mode(cx)),
+                ))
+                .child(self.bar_tool_button(
+                    "info-toggle",
+                    "Info",
+                    self.inspector_visible,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.toggle_inspector(cx)),
+                ))
+        });
+
+        let zoom = div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(2.0))
+            .when(wide, |el| {
+                el.child(self.hud_icon_btn(
+                    "zoom-out",
+                    icons::MINUS,
+                    has_image,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.zoom_from_center(0.8, cx)),
+                ))
+            })
+            .when_some(zoom_label, |el, label| {
+                el.child(
+                    div()
+                        .id("zoom-toggle")
+                        .h(px(28.0))
+                        .min_w(px(48.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .text_size(px(13.0))
+                        .text_color(theme.text_primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_fit_100_from_center(cx)))
+                        .child(label),
+                )
+            })
+            .when(wide, |el| {
+                el.child(self.hud_icon_btn(
+                    "zoom-in",
+                    icons::PLUS,
+                    has_image,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.zoom_from_center(1.25, cx)),
+                ))
+                .child(self.hud_divider(theme))
+            })
+            .child(self.hud_icon_btn(
+                "more-btn",
+                icons::MORE,
+                true,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.more_menu_open = true;
+                    cx.notify();
+                }),
+            ));
+
         div()
-            .id("lumen-bottom-hud")
+            .id("lumen-bottom-bar")
             .absolute()
-            .bottom(px(bottom_px))
+            .bottom(px(bottom))
             .left_0()
             .right(px(right_reserve))
+            .h(px(BOTTOM_BAR_HEIGHT))
+            .px(px(8.0))
             .flex()
-            .justify_center()
-            .child(
+            .items_center()
+            .when(overlay, |el| el.bg(theme.canvas_bg))
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                this.hud_hovered = *hovered;
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(position)
+            .when_some(tools, |el, tools| el.child(tools))
+            .child(zoom)
+            .into_any_element()
+    }
+
+    /// The `⋯` popover holding everything that is not in the bars.
+    fn render_more_menu(
+        &self,
+        theme: LumenTheme,
+        right: f32,
+        bottom: f32,
+        max_height: f32,
+        bar_shows_tools: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let hidden_tools: &[MenuItem] = if bar_shows_tools { &[] } else { MORE_MENU_TOOLS };
+        let has_image = self.active_display.is_some();
+        let pixel_grid_available = self.pixel_grid_available();
+
+        let rows = hidden_tools
+            .iter()
+            .chain(MORE_MENU)
+            .enumerate()
+            .map(|(i, &item)| {
+                let (label, shortcut, command) = match item {
+                    MenuItem::Separator => {
+                        return div()
+                            .flex_none()
+                            .h(px(1.0))
+                            .mx(px(4.0))
+                            .my(px(5.0))
+                            .bg(theme.border)
+                            .into_any_element();
+                    }
+                    MenuItem::AllCommands => ("All commands…", "Ctrl+Shift+P", None),
+                    MenuItem::Command(label, shortcut, command) => (label, shortcut, Some(command)),
+                };
+                let enabled = match command {
+                    Some(PaletteCommand::TogglePixelGrid) => pixel_grid_available,
+                    Some(PaletteCommand::MoveToTrash) => self.active_key.is_some(),
+                    Some(
+                        PaletteCommand::ToggleCrop
+                        | PaletteCommand::ToggleAnnotate
+                        | PaletteCommand::TogglePicker
+                        | PaletteCommand::RotateCw
+                        | PaletteCommand::RotateCcw
+                        | PaletteCommand::FlipH
+                        | PaletteCommand::CopyImage
+                        | PaletteCommand::Print,
+                    ) => has_image,
+                    _ => true,
+                };
+                let on = match command {
+                    Some(PaletteCommand::ToggleCrop) => self.crop.active,
+                    Some(PaletteCommand::ToggleAnnotate) => self.annotate.active,
+                    Some(PaletteCommand::ToggleCompare) => self.compare.is_some(),
+                    Some(PaletteCommand::ToggleInspector) => self.inspector_visible,
+                    Some(PaletteCommand::TogglePicker) => self.picker_active,
+                    Some(PaletteCommand::ToggleFilmstrip) => self.filmstrip.visible,
+                    Some(PaletteCommand::TogglePixelGrid) => {
+                        pixel_grid_available && self.show_pixel_grid
+                    }
+                    _ => false,
+                };
+                let color = if !enabled {
+                    theme.text_muted
+                } else if command == Some(PaletteCommand::MoveToTrash) {
+                    theme.danger
+                } else if on {
+                    theme.accent
+                } else {
+                    theme.text_primary
+                };
+
                 div()
-                    .id("lumen-bottom-pill")
+                    .id(("more-menu-item", i))
+                    .flex_none()
+                    .h(px(28.0))
+                    .px(px(9.0))
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(12.0))
-                    .bg(theme.surface)
+                    .justify_between()
+                    .rounded(px(5.0))
+                    .text_size(px(13.0))
+                    .text_color(color)
+                    .when(!enabled, |el| el.opacity(0.5))
+                    .when(enabled, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.more_menu_open = false;
+                                match command {
+                                    Some(command) => {
+                                        this.execute_palette_command(command, window, cx)
+                                    }
+                                    None => this.open_command_palette(cx),
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .child(label)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(shortcut),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+
+        // The backdrop closes the menu on an outside click without touching the photo.
+        div()
+            .id("lumen-more-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.more_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("lumen-more-menu")
+                    .absolute()
+                    .right(px(right))
+                    .bottom(px(bottom))
+                    .w(px(236.0))
+                    .max_h(px(max_height.max(1.0)))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .p(px(5.0))
+                    .rounded(px(9.0))
+                    .bg(theme.surface_solid)
                     .border_1()
                     .border_color(theme.border)
-                    .on_hover(cx.listener(|this, hovered: &bool, _, _| {
-                        this.hud_hovered = *hovered;
-                    }))
+                    .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.hud_icon_btn(
-                        "nav-prev",
-                        "←",
-                        can_prev,
-                        theme,
-                        cx.listener(|this, _, window, cx| this.navigate_delta(-1, window, cx)),
-                    ))
-                    .child(self.hud_icon_btn(
-                        "nav-next",
-                        "→",
-                        can_next,
-                        theme,
-                        cx.listener(|this, _, window, cx| this.navigate_delta(1, window, cx)),
-                    ))
-                    .child(self.hud_divider(theme))
-                    .child(self.hud_icon_btn(
-                        "zoom-out",
-                        "−",
-                        self.active_display.is_some(),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(d) = &this.active_display {
-                                let c = (
-                                    this.last_viewport_logical.0 * 0.5,
-                                    this.last_viewport_logical.1 * 0.5,
-                                );
-                                this.camera.zoom_around_cursor(
-                                    0.8,
-                                    c,
-                                    this.last_viewport_logical,
-                                    this.last_scale_factor,
-                                    d.native_size,
-                                );
-                                this.sync_tier2_tiles();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                    .child(self.hud_pill_button(
-                        "zoom-fit",
-                        "Fit",
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(d) = &this.active_display {
-                                this.camera.fit_to_window(
-                                    this.last_viewport_logical,
-                                    this.last_scale_factor,
-                                    d.native_size,
-                                );
-                                this.sync_tier2_tiles();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                    .child(self.hud_pill_button(
-                        "zoom-100",
-                        "100%",
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(d) = &this.active_display {
-                                let c = (
-                                    this.last_viewport_logical.0 * 0.5,
-                                    this.last_viewport_logical.1 * 0.5,
-                                );
-                                this.camera.set_zoom_100(
-                                    c,
-                                    this.last_viewport_logical,
-                                    this.last_scale_factor,
-                                    d.native_size,
-                                );
-                                this.maybe_request_higher_res_tier1();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                    .child(self.hud_icon_btn(
-                        "zoom-in",
-                        "+",
-                        self.active_display.is_some(),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(d) = &this.active_display {
-                                let c = (
-                                    this.last_viewport_logical.0 * 0.5,
-                                    this.last_viewport_logical.1 * 0.5,
-                                );
-                                this.camera.zoom_around_cursor(
-                                    1.25,
-                                    c,
-                                    this.last_viewport_logical,
-                                    this.last_scale_factor,
-                                    d.native_size,
-                                );
-                                this.maybe_request_higher_res_tier1();
-                                cx.notify();
-                            }
-                        }),
-                    ))
-                    .when(show_grid_btn, |el| {
-                        el.child(self.hud_pill_button(
-                            "grid-toggle",
-                            if self.show_pixel_grid { "Grid •" } else { "Grid" },
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_pixel_grid = !this.show_pixel_grid;
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(self.hud_divider(theme))
-                    .child(self.hud_pill_button(
-                        "compare-toggle",
-                        if self.compare.is_some() {
-                            "Compare •"
-                        } else {
-                            "Compare"
-                        },
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_compare_mode(cx)),
-                    ))
-                    .child(self.hud_pill_button(
-                        "pick-toggle",
-                        if self.picker_active { "Pick •" } else { "Pick" },
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_picker(cx)),
-                    ))
-                    .child(self.hud_pill_button(
-                        "crop-toggle",
-                        if self.crop.active { "Crop •" } else { "Crop" },
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_crop_mode(cx)),
-                    ))
-                    .child(self.hud_pill_button(
-                        "annotate-toggle",
-                        if self.annotate.active {
-                            "Markup •"
-                        } else {
-                            "Markup"
-                        },
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_annotate(cx)),
-                    ))
-                    .child(self.hud_pill_button(
-                        "info-toggle",
-                        if self.inspector_visible { "Info •" } else { "Info" },
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_inspector(cx)),
-                    ))
-                    .child(self.hud_pill_button(
-                        "strip-toggle",
-                        if self.filmstrip.visible {
-                            "Strip •"
-                        } else {
-                            "Strip"
-                        },
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_filmstrip(cx)),
-                    ))
-                    .child(self.hud_pill_button(
-                        "grid-overview-toggle",
-                        if self.grid.visible { "Grid •" } else { "Grid" },
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_grid_view(cx)),
-                    ))
-                    .child(self.hud_divider(theme))
-                    .child(self.hud_icon_btn(
-                        "rot-ccw",
-                        "↺",
-                        self.active_display.is_some(),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.camera.transform.rotate_ccw();
-                            this.camera.pan_logical = (0.0, 0.0);
-                            this.crop.cancel();
-                            this.request_transformed_frame(true);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(self.hud_icon_btn(
-                        "rot-cw",
-                        "↻",
-                        self.active_display.is_some(),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.camera.transform.rotate_cw();
-                            this.camera.pan_logical = (0.0, 0.0);
-                            this.crop.cancel();
-                            this.request_transformed_frame(true);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(self.hud_icon_btn(
-                        "trash-btn",
-                        "⌫",
-                        self.active_key.is_some(),
-                        theme,
-                        cx.listener(|this, _, _, _| this.trigger_trash()),
-                    )),
+                    .children(rows),
             )
             .into_any_element()
     }
@@ -3920,6 +4043,7 @@ impl LumenViewer {
     fn render_annotate_toolbar(
         &self,
         theme: LumenTheme,
+        top: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let active_tool = self.annotate.tool;
@@ -3927,18 +4051,13 @@ impl LumenViewer {
         let has_selection = self.annotate.selected.is_some();
         let active_color = self.annotate.color;
         let stroke_label = self.annotate.stroke_label();
-        let right_reserve = if self.inspector_visible {
-            INSPECTOR_WIDTH_PX
-        } else {
-            0.0
-        };
 
         div()
             .id("lumen-annotate-toolbar")
             .absolute()
-            .top(px(58.0))
+            .top(px(top))
             .left_0()
-            .right(px(right_reserve))
+            .right_0()
             .flex()
             .justify_center()
             .child(
@@ -4855,6 +4974,7 @@ impl LumenViewer {
         &mut self,
         theme: LumenTheme,
         strip_width: f32,
+        bottom: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let range = self.filmstrip.visible_range(self.entries.len(), strip_width);
@@ -4880,14 +5000,11 @@ impl LumenViewer {
         div()
             .id("lumen-filmstrip")
             .absolute()
-            .bottom_0()
+            .bottom(px(bottom))
             .left_0()
-            .right_0()
+            .w(px(strip_width))
             .h(px(FilmstripState::STRIP_HEIGHT))
             .overflow_hidden()
-            .bg(theme.surface)
-            .border_t_1()
-            .border_color(theme.border)
             .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                 this.hud_hovered = *hovered;
             }))
@@ -4902,7 +5019,7 @@ impl LumenViewer {
                 this.filmstrip.scroll_by(
                     delta,
                     this.entries.len(),
-                    this.last_window_content_logical.0,
+                    this.last_viewport_logical.0,
                 );
                 this.request_visible_thumbnails();
                 cx.notify();
@@ -4915,9 +5032,8 @@ impl LumenViewer {
                 } else if st.flag == CullFlag::Rejected {
                     gpui::rgba(0xEF4444FF)
                 } else {
-                    theme.border
+                    transparent_black().into()
                 };
-                let border_w = if is_active { px(2.0) } else { px(1.0) };
 
                 div()
                     .id(("filmstrip-slot", idx))
@@ -4926,11 +5042,12 @@ impl LumenViewer {
                     .left(px(left_px))
                     .w(px(FilmstripState::SLOT_W))
                     .h(px(FilmstripState::SLOT_H))
-                    .rounded(px(6.0))
+                    .rounded(px(4.0))
                     .overflow_hidden()
                     .bg(theme.surface_solid)
-                    .border(border_w)
+                    .border_2()
                     .border_color(border_color)
+                    .when(!is_active, |el| el.opacity(0.5))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -4972,28 +5089,17 @@ impl LumenViewer {
         &self,
         toast: &ToastState,
         theme: LumenTheme,
+        bottom: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let _ = toast.shown_at;
-        let bottom_px = if self.filmstrip.visible {
-            FilmstripState::STRIP_HEIGHT + 66.0
-        } else if self.crop.active {
-            108.0
-        } else {
-            66.0
-        };
-        let right_reserve = if self.inspector_visible {
-            INSPECTOR_WIDTH_PX
-        } else {
-            0.0
-        };
 
         div()
             .id("lumen-toast")
             .absolute()
-            .bottom(px(bottom_px))
+            .bottom(px(bottom))
             .left_0()
-            .right(px(right_reserve))
+            .right_0()
             .flex()
             .justify_center()
             .child(
@@ -5045,6 +5151,7 @@ impl LumenViewer {
         &self,
         payloads: &[QrPayload],
         theme: LumenTheme,
+        bottom: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let Some(first) = payloads.first() else {
@@ -5064,25 +5171,12 @@ impl LumenViewer {
         } else {
             "QR".to_string()
         };
-        let bottom_px = if self.toast.is_some() {
-            116.0
-        } else if self.filmstrip.visible {
-            FilmstripState::STRIP_HEIGHT + 66.0
-        } else {
-            66.0
-        };
-        let right_reserve = if self.inspector_visible {
-            INSPECTOR_WIDTH_PX
-        } else {
-            0.0
-        };
-
         div()
             .id("lumen-qr-pill")
             .absolute()
-            .bottom(px(bottom_px))
+            .bottom(px(bottom))
             .left_0()
-            .right(px(right_reserve))
+            .right_0()
             .flex()
             .justify_center()
             .child(
@@ -5214,32 +5308,26 @@ impl LumenViewer {
     fn hud_icon_btn(
         &self,
         id: &'static str,
-        symbol: &'static str,
+        icon: &'static str,
         enabled: bool,
         theme: LumenTheme,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
         div()
             .id(id)
-            .w(px(28.0))
-            .h(px(26.0))
+            .size(px(28.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
-            .text_sm()
-            .text_color(if enabled {
-                theme.text_primary
-            } else {
-                theme.text_muted
-            })
+            .rounded(px(5.0))
             .when(enabled, |el| {
                 el.cursor_pointer()
                     .hover(move |s| s.bg(theme.surface_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(on_click)
             })
-            .child(symbol)
+            .when(!enabled, |el| el.opacity(0.4))
+            .child(line_icon(icon, theme.text_primary))
     }
 
     fn trigger_print(&self) {
@@ -5254,7 +5342,7 @@ impl LumenViewer {
     fn window_control_button(
         &self,
         id: &'static str,
-        symbol: &'static str,
+        icon: &'static str,
         theme: LumenTheme,
         is_close: bool,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -5266,19 +5354,16 @@ impl LumenViewer {
         };
         div()
             .id(id)
-            .w(px(26.0))
-            .h(px(26.0))
+            .size(px(28.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
-            .text_sm()
-            .text_color(theme.text_primary)
+            .rounded(px(5.0))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(on_click)
-            .child(symbol)
+            .child(line_icon(icon, theme.text_primary))
     }
 }
 
@@ -5331,14 +5416,19 @@ impl Render for LumenViewer {
         } else {
             0.0
         };
+        // In a window the bars get their own rows, so they never cover the photo.
+        // Fullscreen gives the photo the whole screen and overlays them on mouse move.
+        let docked = !window.is_fullscreen();
+        let top_reserve = if docked { TOP_BAR_HEIGHT } else { 0.0 };
+        let bar_reserve = if docked { BOTTOM_BAR_HEIGHT } else { 0.0 };
         let viewport_w = (content_w - insp_reserve).max(1.0);
-        let viewport_h = (content_h - strip_reserve).max(1.0);
+        let viewport_h = (content_h - top_reserve - bar_reserve - strip_reserve).max(1.0);
         self.last_window_content_logical = (content_w, content_h);
         self.last_viewport_logical = (viewport_w, viewport_h);
         self.last_scale_factor = scale_factor;
 
         if self.filmstrip.visible {
-            self.filmstrip.clamp_scroll(self.entries.len(), content_w);
+            self.filmstrip.clamp_scroll(self.entries.len(), viewport_w);
             self.request_visible_thumbnails();
         }
 
@@ -5500,31 +5590,56 @@ impl Render for LumenViewer {
         )
         .size_full();
 
+        // Tools floating over the photo step clear of the bars when those overlay it.
+        let float_top = FLOAT_GAP + TOP_BAR_HEIGHT - top_reserve;
+        let float_bottom = FLOAT_GAP + BOTTOM_BAR_HEIGHT - bar_reserve;
+        let toast_bottom = float_bottom + if self.crop.active { 48.0 } else { 0.0 };
+        let qr_bottom = toast_bottom + if self.toast.is_some() { 50.0 } else { 0.0 };
+        // The bottom bar sits under the filmstrip, or just above it in fullscreen.
+        let bar_bottom = if docked { 0.0 } else { strip_reserve };
+        let show_chrome = docked || self.hud_visible || self.more_menu_open;
+
         let filmstrip_el = self
             .filmstrip
             .visible
-            .then(|| self.render_filmstrip(theme, content_w, cx));
+            .then(|| self.render_filmstrip(theme, viewport_w, bar_reserve, cx));
         let inspector_el = self
             .inspector_visible
-            .then(|| self.render_inspector_panel(theme, cx));
+            .then(|| self.render_inspector_panel(theme, rounding, cx));
         let compare_bar_el = self
             .compare
             .is_some()
-            .then(|| self.render_compare_bar(theme, cx));
+            .then(|| self.render_compare_bar(theme, float_top, cx));
         let crop_bar_el = self
             .crop
             .active
-            .then(|| self.render_crop_toolbar(theme, cx));
+            .then(|| self.render_crop_toolbar(theme, float_bottom, cx));
         let annotate_bar_el = self
             .annotate
             .active
-            .then(|| self.render_annotate_toolbar(theme, cx));
+            .then(|| self.render_annotate_toolbar(theme, float_top, cx));
+        let more_menu_el = self.more_menu_open.then(|| {
+            let bottom = bar_bottom + BOTTOM_BAR_HEIGHT + 4.0;
+            self.render_more_menu(
+                theme,
+                insp_reserve + 8.0,
+                bottom,
+                content_h - bottom - 8.0,
+                viewport_w >= BAR_TOOLS_WIDTH,
+                cx,
+            )
+        });
         let loupe_el = if self.picker_active {
             self.picker_patch
                 .clone()
                 .map(|p| self.render_color_loupe_card(p, theme))
         } else {
             None
+        };
+
+        // Pointer position in the photo area's own coordinates.
+        let to_stage = move |p: Point<Pixels>| {
+            (p.x.as_f32() - inset_f, p.y.as_f32() - inset_f - top_reserve)
         };
 
         let inner_content = div()
@@ -5553,10 +5668,7 @@ impl Render for LumenViewer {
             })
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
                 cx.stop_propagation();
-                let local = (
-                    event.position.x.as_f32() - inset_f,
-                    event.position.y.as_f32() - inset_f,
-                );
+                let local = to_stage(event.position);
                 if let Some(cmp) = this.compare.as_mut()
                     && cmp.dragging_split
                 {
@@ -5656,10 +5768,7 @@ impl Render for LumenViewer {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     window.focus(&this.focus_handle, cx);
-                    let local_cursor = (
-                        event.position.x.as_f32() - inset_f,
-                        event.position.y.as_f32() - inset_f,
-                    );
+                    let local_cursor = to_stage(event.position);
                     if this.picker_active {
                         if let Some(patch) = &this.picker_patch {
                             let text = if event.modifiers.shift {
@@ -5837,10 +5946,7 @@ impl Render for LumenViewer {
                         let next = (this.pinch_last_scale + event.delta).max(0.05);
                         let factor = (next / this.pinch_last_scale.max(0.05)).clamp(0.5, 2.0);
                         this.pinch_last_scale = next;
-                        let local_cursor = (
-                            event.position.x.as_f32() - inset_f,
-                            event.position.y.as_f32() - inset_f,
-                        );
+                        let local_cursor = to_stage(event.position);
                         this.camera.zoom_around_cursor(
                             factor,
                             local_cursor,
@@ -5873,10 +5979,7 @@ impl Render for LumenViewer {
                 );
                 match action {
                     TouchpadScrollAction::Zoom(factor) => {
-                        let local_cursor = (
-                            event.position.x.as_f32() - inset_f,
-                            event.position.y.as_f32() - inset_f,
-                        );
+                        let local_cursor = to_stage(event.position);
                         this.camera.zoom_around_cursor(
                             factor,
                             local_cursor,
@@ -5905,14 +6008,15 @@ impl Render for LumenViewer {
                 }
             }))
             .child(
+                // The photo area. Everything inside is positioned relative to it.
                 div()
                     .absolute()
-                    .top_0()
+                    .top(px(top_reserve))
                     .left_0()
                     .right(px(insp_reserve))
-                    .bottom(px(strip_reserve))
-                    .child(viewport_canvas),
-            )
+                    .bottom(px(bar_reserve + strip_reserve))
+                    .overflow_hidden()
+                    .child(viewport_canvas)
             .when(self.active_display.is_none() && self.decode_error.is_none(), |el| {
                 el.child(
                     div()
@@ -5980,10 +6084,6 @@ impl Render for LumenViewer {
                         ),
                 )
             })
-            .when(self.hud_visible, |el| {
-                el.child(self.render_header_bar(theme, cx))
-                    .child(self.render_bottom_hud(theme, cx))
-            })
             .when_some(compare_bar_el, |el, bar| el.child(bar))
             .when_some(annotate_bar_el, |el, bar| el.child(bar))
             .when_some(crop_bar_el, |el, bar| el.child(bar))
@@ -6037,13 +6137,26 @@ impl Render for LumenViewer {
                     .as_ref()
                     .filter(|(k, _)| self.active_key.as_ref() == Some(k) && self.compare.is_none())
                     .map(|(_, p)| p.clone()),
-                |el, payloads| el.child(self.render_qr_pill(&payloads, theme, cx)),
+                |el, payloads| el.child(self.render_qr_pill(&payloads, theme, qr_bottom, cx)),
             )
             .when_some(self.toast.clone(), |el, toast| {
-                el.child(self.render_toast(&toast, theme, cx))
+                el.child(self.render_toast(&toast, theme, toast_bottom, cx))
+            }),
+            )
+            .when(show_chrome, |el| {
+                el.child(self.render_top_bar(theme, !docked, insp_reserve, cx))
+                    .child(self.render_bottom_bar(
+                        theme,
+                        !docked,
+                        bar_bottom,
+                        insp_reserve,
+                        viewport_w,
+                        cx,
+                    ))
             })
             .when_some(inspector_el, |el, panel| el.child(panel))
             .when_some(filmstrip_el, |el, strip| el.child(strip))
+            .when_some(more_menu_el, |el, menu| el.child(menu))
             .when(self.grid.visible, |el| {
                 el.child(self.render_grid_overview(theme, content_w, content_h, cx))
             })

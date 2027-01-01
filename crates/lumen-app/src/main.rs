@@ -19,7 +19,7 @@ use lumen_decode::LumenDecoder;
 use lumen_interop::{
     IpcRequest, LinuxFolderSource, load_config, load_theme_slug, try_send_to_running_instance,
 };
-use lumen_ui::{BackendEvent, LumenViewer, ThemeKind, UiCommand};
+use lumen_ui::{BackendEvent, LumenAssets, LumenViewer, ThemeKind, UiCommand};
 
 use crate::cli::CliArgs;
 use crate::orchestrator::Orchestrator;
@@ -363,6 +363,7 @@ fn main() {
     let start_compare = args.start_compare;
 
     application()
+        .with_assets(LumenAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);

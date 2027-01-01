@@ -143,7 +143,7 @@ Lumen ships built-in inspection and export workflows without leaving the viewer:
 
 ### Non-Destructive Quick Crop (`Ctrl+E`) & Native Print (`Ctrl+P`)
 - Non-destructive **Quick Crop** overlay with aspect presets and copy export in **PNG**, **JPEG**, or **WebP** with configurable quality (`Enter` to export copy).
-- Native **GNOME Print Portal** integration (`Ctrl+P` or header Print button) backed by a pure-Rust **PDF 1.4 generator** running off the UI thread.
+- Native **GNOME Print Portal** integration (`Ctrl+P` or `⋯` → Print…) backed by a pure-Rust **PDF 1.4 generator** running off the UI thread.
 
 ## Architecture
 
