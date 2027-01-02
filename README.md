@@ -12,7 +12,7 @@
 ![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue)
 
 <p align="center">
-  <img src="assets/screenshots/viewer-dark.png" alt="Lumen Viewer (Carbon Dark theme with Filmstrip)" width="100%" />
+  <img src="assets/screenshots/viewer-dark.png" alt="Lumen Viewer (Carbon Dark theme with slim bars and Filmstrip)" width="100%" />
 </p>
 
 ## Screenshots
@@ -21,11 +21,11 @@
 | :---: | :---: |
 | ![Lumen Compare Mode](assets/screenshots/compare-split.png) | ![Lumen EXIF Inspector and Histogram](assets/screenshots/inspector-histogram.png) |
 
-| Light Theme (`pure-light`) with GNOME System Accent |
-| :---: |
-| ![Lumen Light Theme](assets/screenshots/light-theme.png) |
+| Grid Overview & Photo Culling (`Ctrl+G`) | Light Theme (`pure-light`) with GNOME System Accent |
+| :---: | :---: |
+| ![Lumen Grid Overview](assets/screenshots/grid-overview.png) | ![Lumen Light Theme](assets/screenshots/light-theme.png) |
 
-> Screenshots captured on Ubuntu 26.04.1 LTS (GNOME) with Lumen `0.1.0`. The purple accent color is pulled live from the desktop via the Freedesktop XDG Desktop Portal.
+> Screenshots captured on Ubuntu 26.04.1 LTS (GNOME) with Lumen `0.4.0`. The purple accent color is pulled live from the desktop via the Freedesktop XDG Desktop Portal.
 
 ## Benchmarks: Lumen 0.1.0 vs GNOME Image Viewer (Loupe 50.0)
 
